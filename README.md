@@ -19,6 +19,9 @@ Funcional (MVP):
   dibujada como pedales, amplificador y caja; arrastrá un pedal para reordenar la señal.
 - Catálogo de 359 modelos con nombres de perillas y defaults.
 - Cambio de modelo por bloque, on/off y edición de perillas (escribe al buffer en vivo).
+- La app **sigue al pedal**: si cambiás de preset con el footswitch, en ~1 s se
+  actualizan nombre, cadena y perillas (polling del bloque de estado, byte 0,
+  igual que M-EFCS). Los cambios sin guardar se descartan, como en el pedal.
 - Guardado en cualquier slot (write bank + COMMIT + verificación de lectura).
 - Respaldo de los 160 presets en un clic (solo lectura) a
   `~/.local/share/l-efcs/backups`, con manifiesto JSON de nombres.
@@ -81,6 +84,12 @@ checksum, `pack7`/`unpack7`, `COMMIT`, save de 532 bytes).
   comparando después los 160 presets del flash contra el respaldo: idénticos.
 - Las escrituras de perillas, modelo y on/off sí se aplican por separado y se
   comprueban con un ACK; ninguna escritura se da por buena sin ACK.
+- El cambio de preset desde la pedalera **no se anuncia**: el pedal solo cambia
+  el byte 0 del bloque global/estado (`read 0,86,espacio 2`). M-EFCS tiene
+  `_pollStatus`/`_startPolling` y consulta ese bloque una vez por segundo
+  (`mvave listen` hace lo mismo). L-EFCS lo consulta cada 900 ms, y cuando el
+  índice cambia relee el *edit buffer* (el pedal lo recarga solo) para refrescar
+  toda la interfaz. Es solo lectura: nunca escribe ni hace `COMMIT`.
 
 ## Créditos y licencia
 

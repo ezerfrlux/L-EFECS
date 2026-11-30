@@ -183,17 +183,60 @@ impl LefcsApp {
         self.devices.iter().any(|d| device_is_mk300(&d.name))
     }
 
+    /// Poll the global/status block. Byte 0 is the preset the pedal is
+    /// currently on; it changes when a footswitch changes preset, even if the
+    /// app did not ask for it. When that happens the pedal refills its edit
+    /// buffer with the new preset, so read it back and follow along.
     fn poll_status(&mut self) {
         let Some(link) = self.link.as_mut() else {
             return;
         };
-        match link.status() {
-            Ok(payload) => {
-                self.device_preset = payload.first().copied();
+        let payload = match link.status() {
+            Ok(payload) => payload,
+            Err(e) => {
                 self.last_poll = Some(Instant::now());
+                self.error = Some(format!("Poll falló: {e}"));
+                return;
+            }
+        };
+        self.last_poll = Some(Instant::now());
+        self.error = None;
+
+        let Some(slot) = payload.first().copied() else {
+            return;
+        };
+        let slot = slot as usize;
+        if slot >= preset::SLOTS {
+            return;
+        }
+
+        let followed = self.device_preset != Some(slot as u8);
+        self.device_preset = Some(slot as u8);
+        if !followed {
+            return;
+        }
+
+        // The buffer is refilled asynchronously after the footswitch, so give
+        // the pedal a moment before reading it.
+        std::thread::sleep(Duration::from_millis(250));
+        match link.read_preset() {
+            Ok(p) => {
+                self.current_slot = slot;
+                let name = p.name();
+                self.current = p;
+                // A drag in progress refers to the old preset's chain.
+                self.drag_from = None;
+                self.drag_to = None;
+                self.status = format!("Preset {:03} · {name} · seguido desde el pedal", slot + 1);
                 self.error = None;
             }
-            Err(e) => self.error = Some(format!("Poll falló: {e}")),
+            Err(e) => {
+                self.current_slot = slot;
+                self.error = Some(format!(
+                    "El pedal cambió al slot {:03} pero no pude leerlo: {e}",
+                    slot + 1
+                ));
+            }
         }
     }
 
@@ -1179,13 +1222,15 @@ impl eframe::App for LefcsApp {
         if self.connected()
             && self
                 .last_poll
-                .map(|t| t.elapsed() > Duration::from_secs(1))
+                .map(|t| t.elapsed() > Duration::from_millis(900))
                 .unwrap_or(true)
         {
             self.poll_status();
         }
         if self.connected() {
-            ui.ctx().request_repaint_after(Duration::from_secs(2));
+            // Keep polling while another window has focus too, so a footswitch
+            // change is reflected within about a second.
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
         } else {
             // Poll for the pedal appearing, like M-EFCS' "Scanning devices…".
             if self
