@@ -1,0 +1,18 @@
+[package]
+name = "l-efcs"
+version = "0.1.0"
+edition = "2021"
+description = "L-EFCS: native Linux editor for the M-VAVE MK-300"
+license = "MIT"
+
+[dependencies]
+eframe = "0.37"
+midir = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+
+[profile.release]
+opt-level = 2
+lto = "thin"

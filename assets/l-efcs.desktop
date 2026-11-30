@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=L-EFCS
+Comment=Editor nativo para M-VAVE MK-300
+Exec=l-efcs
+Icon=l-efcs
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupNotify=true
