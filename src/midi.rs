@@ -143,6 +143,26 @@ impl MidiLink {
         while self.rx.try_recv().is_ok() {}
     }
 
+    /// Send a write frame and wait for the pedal's ack. The pedal silently
+    /// drops frames with a bad checksum, so an ack is the only proof it landed.
+    fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        self.drain();
+        self.send(frame)?;
+        let deadline = Instant::now() + Duration::from_millis(900);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                bail!("no ack from the pedal (write ignored?)");
+            }
+            let Some(raw) = self.recv_raw(deadline - now) else {
+                bail!("no ack from the pedal (write ignored?)");
+            };
+            if protocol::is_ack(&raw) {
+                return Ok(());
+            }
+        }
+    }
+
     /// Send a request and wait for its SysEx reply, skipping acks.
     pub fn request(&mut self, frame: &[u8], timeout: Duration) -> Result<Frame> {
         self.drain();
@@ -187,6 +207,46 @@ impl MidiLink {
         Preset::from_bytes(&f.payload[..preset::SIZE]).ok_or_else(|| anyhow!("bad preset size"))
     }
 
+    /// Read all 160 stored presets (space 0) without changing anything.
+    pub fn read_all_slots(&mut self) -> Result<Vec<Preset>> {
+        let mut out = Vec::with_capacity(preset::SLOTS);
+        for slot in 0..preset::SLOTS {
+            out.push(
+                self.read_slot(slot)
+                    .with_context(|| format!("reading slot {}", slot + 1))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Reorder the signal chain in the edit buffer.
+    ///
+    /// Firmware 76 acknowledges the byte-wise `write_u8` writes that older
+    /// firmware accepted, but ignores them for the chain field. Writing the
+    /// whole 448-byte edit-buffer image (space 1) does update it, which is what
+    /// M-EFCS appears to do when a pedal is dragged. Nothing is committed to
+    /// flash here.
+    pub fn set_chain(&mut self, chain: [u8; 11]) -> Result<()> {
+        let mut sorted = chain;
+        sorted.sort_unstable();
+        if sorted != [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            bail!("chain must contain every block exactly once");
+        }
+
+        let mut image = self.read_preset()?;
+        if !image.set_chain(chain) {
+            bail!("invalid chain");
+        }
+        self.write_edit_image_slow(&image.raw)?;
+        std::thread::sleep(Duration::from_millis(120));
+
+        let readback = self.read_preset()?;
+        if readback.chain() != chain {
+            bail!("chain did not read back from the pedal");
+        }
+        Ok(())
+    }
+
     pub fn status(&mut self) -> Result<Vec<u8>> {
         let f = self.request(&protocol::poll(), Duration::from_millis(800))?;
         Ok(f.payload)
@@ -200,23 +260,23 @@ impl MidiLink {
 
     pub fn set_knob(&mut self, block: usize, knob: usize, value: i16) -> Result<()> {
         let off = preset::knob_offset(block, knob) as u32;
-        self.send(&protocol::write_u16(off, value, protocol::SPACE_PRESET))
+        self.write_frame(&protocol::write_u16(off, value, protocol::SPACE_PRESET))
     }
 
     pub fn set_model(&mut self, block: usize, model: u8) -> Result<()> {
         let off = preset::model_offset(block) as u32;
-        self.send(&protocol::write_u8(off, model, protocol::SPACE_PRESET))?;
+        self.write_frame(&protocol::write_u8(off, model, protocol::SPACE_PRESET))?;
         std::thread::sleep(Duration::from_millis(150));
         Ok(())
     }
 
     pub fn set_enabled(&mut self, block: usize, on: bool) -> Result<()> {
         let off = preset::enabled_offset(block) as u32;
-        self.send(&protocol::write_u8(off, on as u8, protocol::SPACE_PRESET))
+        self.write_frame(&protocol::write_u8(off, on as u8, protocol::SPACE_PRESET))
     }
 
     pub fn set_volume(&mut self, v: i16) -> Result<()> {
-        self.send(&protocol::write_u16(
+        self.write_frame(&protocol::write_u16(
             preset::OFF_VOL as u32,
             v,
             protocol::SPACE_PRESET,
@@ -224,7 +284,7 @@ impl MidiLink {
     }
 
     pub fn set_bpm(&mut self, v: i16) -> Result<()> {
-        self.send(&protocol::write_u16(
+        self.write_frame(&protocol::write_u16(
             preset::OFF_BPM as u32,
             v,
             protocol::SPACE_PRESET,
@@ -232,11 +292,39 @@ impl MidiLink {
     }
 
     pub fn set_pan(&mut self, v: i16) -> Result<()> {
-        self.send(&protocol::write_u16(
+        self.write_frame(&protocol::write_u16(
             preset::OFF_PAN as u32,
             v,
             protocol::SPACE_PRESET,
         ))
+    }
+
+    /// Write the edit-buffer image (space 1) without committing it to flash.
+    /// Used as a fallback for fields the pedal does not accept as single writes.
+    pub fn write_edit_image_slow(&mut self, image: &[u8]) -> Result<()> {
+        let chunks = (image.len() / 16) as u32;
+        let frame = protocol::build(
+            protocol::CLS_WRITE,
+            protocol::CMD_READ | (chunks << 7),
+            0,
+            image.len() as u32,
+            protocol::SPACE_PRESET,
+            image,
+        );
+        self.write_frame(&frame)
+    }
+
+    /// Attempt to write several bytes at once (length > 1, one u8 command).
+    pub fn write_bytes_bulk(&mut self, field: u32, data: &[u8]) -> Result<()> {
+        let frame = protocol::build(
+            protocol::CLS_WRITE,
+            protocol::CMD_WRITE_U8,
+            field,
+            data.len() as u32,
+            protocol::SPACE_PRESET,
+            data,
+        );
+        self.write_frame(&frame)
     }
 
     /// Read the 12 knobs of one block (24 bytes at `0x42 + 24*block`).

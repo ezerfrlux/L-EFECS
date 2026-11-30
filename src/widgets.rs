@@ -7,15 +7,15 @@ use eframe::egui::{
 
 use crate::theme::{self, alpha};
 
-pub const CARD_H: f32 = 178.0;
-pub const CARD_GAP: f32 = 26.0;
+pub const CARD_H: f32 = 132.0;
+pub const CARD_GAP: f32 = 12.0;
 
 pub fn card_width(block: usize) -> f32 {
     match block {
-        4 => 168.0, // AMP
-        5 => 140.0, // CAB
-        10 => 92.0, // VOL
-        _ => 112.0,
+        4 => 110.0, // AMP
+        5 => 90.0,  // CAB
+        10 => 60.0, // VOL
+        _ => 74.0,
     }
 }
 
@@ -40,20 +40,20 @@ pub struct CardSpec<'a> {
 
 pub fn draw_card(painter: &egui::Painter, rect: Rect, spec: &CardSpec<'_>) {
     let tone = theme::block_color(spec.block);
-    let r = rect.translate(Vec2::new(0.0, if spec.hovered { -4.0 } else { 0.0 }));
+    let r = rect.translate(Vec2::new(0.0, if spec.hovered { -2.0 } else { 0.0 }));
 
     // Drop shadow.
     painter.rect_filled(
-        r.translate(Vec2::new(0.0, 7.0)),
-        18,
+        r.translate(Vec2::new(0.0, 5.0)),
+        15,
         Color32::from_black_alpha(110),
     );
 
     if spec.selected {
         painter.rect_stroke(
-            r.expand(3.0),
-            19,
-            Stroke::new(1.0, alpha(tone, 140)),
+            r.expand(2.0),
+            15,
+            Stroke::new(1.2, alpha(tone, 90)),
             StrokeKind::Outside,
         );
     }
@@ -65,23 +65,23 @@ pub fn draw_card(painter: &egui::Painter, rect: Rect, spec: &CardSpec<'_>) {
     };
     painter.rect(
         r,
-        16,
+        14,
         body,
         Stroke::new(
-            if spec.selected { 1.8 } else { 1.0 },
+            if spec.selected { 1.6 } else { 1.0 },
             if spec.selected { tone } else { theme::BORDER },
         ),
         StrokeKind::Inside,
     );
 
     // Coloured header strip.
-    let strip = Rect::from_min_size(r.min, Vec2::new(r.width(), 30.0));
+    let strip = Rect::from_min_size(r.min, Vec2::new(r.width(), 24.0));
     let strip_fill = theme::mix(tone, theme::BG, if spec.enabled { 0.10 } else { 0.55 });
     painter.rect_filled(
         strip,
         CornerRadius {
-            nw: 16,
-            ne: 16,
+            nw: 14,
+            ne: 14,
             sw: 0,
             se: 0,
         },
@@ -91,7 +91,7 @@ pub fn draw_card(painter: &egui::Painter, rect: Rect, spec: &CardSpec<'_>) {
         strip.center(),
         Align2::CENTER_CENTER,
         spec.title,
-        FontId::proportional(12.5),
+        FontId::proportional(11.5),
         if spec.enabled {
             Color32::from_rgb(12, 12, 14)
         } else {
@@ -100,19 +100,19 @@ pub fn draw_card(painter: &egui::Painter, rect: Rect, spec: &CardSpec<'_>) {
     );
 
     // LED.
-    let led = Pos2::new(r.right() - 14.0, r.top() + 43.0);
+    let led = Pos2::new(r.right() - 11.0, r.top() + 35.0);
     if spec.enabled {
-        painter.circle_filled(led, 7.0, alpha(tone, 45));
-        painter.circle_filled(led, 3.6, tone);
+        painter.circle_filled(led, 5.6, alpha(tone, 45));
+        painter.circle_filled(led, 2.9, tone);
     } else {
-        painter.circle_filled(led, 3.6, Color32::from_rgb(60, 60, 68));
+        painter.circle_filled(led, 2.9, Color32::from_rgb(60, 60, 68));
     }
 
     painter.text(
-        Pos2::new(r.center().x, r.top() + 50.0),
+        Pos2::new(r.center().x, r.top() + 41.0),
         Align2::CENTER_CENTER,
-        elide(spec.model, if spec.block == 4 { 24 } else { 15 }),
-        FontId::proportional(12.5),
+        elide(spec.model, if spec.block == 4 { 18 } else { 9 }),
+        FontId::proportional(10.5),
         if spec.enabled {
             theme::TEXT
         } else {
@@ -126,17 +126,17 @@ pub fn draw_card(painter: &egui::Painter, rect: Rect, spec: &CardSpec<'_>) {
         10 => {
             draw_knob(
                 painter,
-                Pos2::new(r.center().x, r.top() + 112.0),
-                24.0,
+                Pos2::new(r.center().x, r.top() + 70.0),
+                15.0,
                 spec.knobs[0],
                 tone,
                 spec.enabled,
             );
             painter.text(
-                Pos2::new(r.center().x, r.bottom() - 16.0),
+                Pos2::new(r.center().x, r.bottom() - 13.0),
                 Align2::CENTER_CENTER,
                 "MASTER",
-                FontId::proportional(9.5),
+                FontId::proportional(8.0),
                 theme::MUTED,
             );
         }
@@ -144,22 +144,22 @@ pub fn draw_card(painter: &egui::Painter, rect: Rect, spec: &CardSpec<'_>) {
     }
 
     if !spec.enabled {
-        painter.rect_filled(r, 16, Color32::from_black_alpha(125));
+        painter.rect_filled(r, 14, Color32::from_black_alpha(125));
     }
 }
 
 fn draw_pedal(painter: &egui::Painter, r: &Rect, spec: &CardSpec<'_>, tone: Color32) {
-    let cy = r.top() + 94.0;
-    let step = 34.0;
+    let cy = r.top() + 70.0;
+    let step = 20.0;
     for (i, ratio) in spec.knobs.iter().enumerate() {
         let x = r.center().x + (i as f32 - 1.0) * step;
-        draw_knob(painter, Pos2::new(x, cy), 13.0, *ratio, tone, spec.enabled);
+        draw_knob(painter, Pos2::new(x, cy), 8.5, *ratio, tone, spec.enabled);
     }
 
     // Footswitch.
     let sw = Rect::from_center_size(
-        Pos2::new(r.center().x, r.bottom() - 20.0),
-        Vec2::new(46.0, 10.0),
+        Pos2::new(r.center().x, r.bottom() - 12.0),
+        Vec2::new(30.0, 7.0),
     );
     let sw_fill = if spec.enabled {
         theme::mix(tone, theme::BG, 0.35)
@@ -168,15 +168,15 @@ fn draw_pedal(painter: &egui::Painter, r: &Rect, spec: &CardSpec<'_>, tone: Colo
     };
     painter.rect(
         sw,
-        5,
+        4,
         sw_fill,
         Stroke::new(1.0, alpha(tone, 120)),
         StrokeKind::Inside,
     );
     for dx in [-1.0, 1.0] {
         painter.circle_filled(
-            Pos2::new(sw.center().x + dx * 39.0, sw.center().y),
-            1.8,
+            Pos2::new(sw.center().x + dx * 24.0, sw.center().y),
+            1.5,
             Color32::from_rgb(80, 80, 90),
         );
     }
@@ -184,67 +184,67 @@ fn draw_pedal(painter: &egui::Painter, r: &Rect, spec: &CardSpec<'_>, tone: Colo
 
 fn draw_amp(painter: &egui::Painter, r: &Rect, spec: &CardSpec<'_>, tone: Color32) {
     // Control knobs.
-    let cy = r.top() + 90.0;
+    let cy = r.top() + 66.0;
     for (i, ratio) in spec.knobs.iter().enumerate() {
-        let x = r.center().x + (i as f32 - 1.0) * 40.0;
-        draw_knob(painter, Pos2::new(x, cy), 13.5, *ratio, tone, spec.enabled);
+        let x = r.center().x + (i as f32 - 1.0) * 25.0;
+        draw_knob(painter, Pos2::new(x, cy), 9.5, *ratio, tone, spec.enabled);
     }
 
     // Speaker grille.
     let grille = Rect::from_min_max(
-        Pos2::new(r.left() + 14.0, r.top() + 116.0),
-        Pos2::new(r.right() - 14.0, r.bottom() - 14.0),
+        Pos2::new(r.left() + 9.0, r.top() + 84.0),
+        Pos2::new(r.right() - 9.0, r.bottom() - 9.0),
     );
     painter.rect(
         grille,
-        8,
+        6,
         Color32::from_rgb(11, 11, 14),
         Stroke::new(1.0, Color32::from_rgb(45, 45, 52)),
         StrokeKind::Inside,
     );
-    let mut y = grille.top() + 6.0;
+    let mut y = grille.top() + 5.0;
     while y < grille.bottom() - 2.0 {
         painter.line_segment(
             [
-                Pos2::new(grille.left() + 5.0, y),
-                Pos2::new(grille.right() - 5.0, y),
+                Pos2::new(grille.left() + 4.0, y),
+                Pos2::new(grille.right() - 4.0, y),
             ],
             Stroke::new(1.0, Color32::from_rgb(28, 28, 34)),
         );
-        y += 7.0;
+        y += 5.5;
     }
     painter.text(
-        Pos2::new(grille.center().x, grille.bottom() - 9.0),
+        Pos2::new(grille.center().x, grille.bottom() - 6.0),
         Align2::CENTER_CENTER,
         "M-VAVE",
-        FontId::proportional(8.5),
+        FontId::proportional(7.0),
         alpha(tone, 170),
     );
 }
 
 fn draw_cab(painter: &egui::Painter, r: &Rect, spec: &CardSpec<'_>, tone: Color32) {
-    let top = r.top() + 70.0;
-    for (row, y) in [top + 12.0, top + 52.0].iter().enumerate() {
-        for (col, x) in [r.center().x - 30.0, r.center().x + 30.0]
+    let top = r.top() + 46.0;
+    for (row, y) in [top + 10.0, top + 38.0].iter().enumerate() {
+        for (col, x) in [r.center().x - 19.0, r.center().x + 19.0]
             .iter()
             .enumerate()
         {
             let center = Pos2::new(*x, *y);
-            painter.circle_filled(center, 20.0, Color32::from_rgb(12, 12, 16));
+            painter.circle_filled(center, 14.0, Color32::from_rgb(12, 12, 16));
             painter.circle_stroke(
                 center,
-                20.0,
-                Stroke::new(1.2, Color32::from_rgb(60, 60, 70)),
+                14.0,
+                Stroke::new(1.1, Color32::from_rgb(60, 60, 70)),
             );
             painter.circle_stroke(
                 center,
-                13.0,
+                9.0,
                 Stroke::new(1.0, alpha(tone, if spec.enabled { 110 } else { 45 })),
             );
-            painter.circle_filled(center, 5.0, Color32::from_rgb(30, 30, 36));
+            painter.circle_filled(center, 3.5, Color32::from_rgb(30, 30, 36));
             if row == 1 && col == 1 {
                 // Small tone LED on the last speaker.
-                painter.circle_filled(center, 2.0, alpha(tone, 200));
+                painter.circle_filled(center, 1.6, alpha(tone, 200));
             }
         }
     }
@@ -262,7 +262,7 @@ pub fn draw_knob(
     let start = -2.356_f32;
     let full = 4.712_f32;
 
-    painter.circle_filled(center, radius + 2.0, Color32::from_black_alpha(70));
+    painter.circle_filled(center, radius + 1.5, Color32::from_black_alpha(70));
     painter.circle_filled(center, radius, Color32::from_rgb(15, 15, 19));
     painter.circle_stroke(
         center,
@@ -282,13 +282,13 @@ pub fn draw_knob(
 
     painter.add(egui::Shape::line(
         arc(start, start + full),
-        Stroke::new(2.0, Color32::from_rgb(45, 45, 54)),
+        Stroke::new(1.6, Color32::from_rgb(45, 45, 54)),
     ));
     if ratio > 0.002 {
         let color = if on { accent } else { theme::MUTED };
         painter.add(egui::Shape::line(
             arc(start, start + full * ratio),
-            Stroke::new(2.2, color),
+            Stroke::new(1.8, color),
         ));
     }
 
@@ -296,23 +296,23 @@ pub fn draw_knob(
     let dir = Vec2::new(a.cos(), a.sin());
     painter.line_segment(
         [center + dir * radius * 0.28, center + dir * radius * 0.82],
-        Stroke::new(2.0, if on { theme::TEXT } else { theme::MUTED }),
+        Stroke::new(1.6, if on { theme::TEXT } else { theme::MUTED }),
     );
-    painter.circle_filled(center, 1.8, if on { accent } else { theme::MUTED });
+    painter.circle_filled(center, 1.4, if on { accent } else { theme::MUTED });
 }
 
 pub fn draw_cable(painter: &egui::Painter, from: Pos2, to: Pos2, tone: Color32) {
-    let c1 = from + Vec2::new(28.0, 10.0);
-    let c2 = to + Vec2::new(-28.0, 10.0);
+    let c1 = from + Vec2::new(16.0, 8.0);
+    let c2 = to + Vec2::new(-16.0, 8.0);
     painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
         [from, c1, c2, to],
         false,
         Color32::TRANSPARENT,
-        Stroke::new(3.0, alpha(tone, 150)),
+        Stroke::new(2.2, alpha(tone, 150)),
     ));
     for p in [from, to] {
-        painter.circle_filled(p, 4.0, Color32::from_rgb(12, 12, 16));
-        painter.circle_stroke(p, 4.0, Stroke::new(1.2, alpha(tone, 200)));
+        painter.circle_filled(p, 3.0, Color32::from_rgb(12, 12, 16));
+        painter.circle_stroke(p, 3.0, Stroke::new(1.1, alpha(tone, 200)));
     }
 }
 

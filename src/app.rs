@@ -3,6 +3,7 @@
 use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Stroke};
 use std::time::{Duration, Instant};
 
+use crate::backup;
 use crate::catalog::{self, Catalog};
 use crate::midi::{self, DeviceInfo, MidiLink};
 use crate::preset::{self, Preset};
@@ -25,6 +26,10 @@ pub struct LefcsApp {
     device_preset: Option<u8>,
     save_slot: usize,
     show_about: bool,
+
+    /// Index in the chain that is being dragged, and the insertion slot.
+    drag_from: Option<usize>,
+    drag_to: Option<usize>,
 }
 
 impl LefcsApp {
@@ -47,6 +52,8 @@ impl LefcsApp {
             device_preset: None,
             save_slot: 1,
             show_about: false,
+            drag_from: None,
+            drag_to: None,
         };
         app.refresh_devices();
         app
@@ -184,6 +191,25 @@ impl LefcsApp {
         if n == preset::SLOTS {
             self.error = None;
             self.status = format!("{n} presets sincronizados");
+        }
+    }
+
+    /// Read-only backup of all 160 stored presets.
+    fn backup_now(&mut self) {
+        let Some(link) = self.link.as_mut() else {
+            self.error = Some("Conectá el pedal para respaldar".into());
+            return;
+        };
+        self.status = "Leyendo los 160 slots para respaldar…".into();
+        match backup::write_bank(link, &backup::default_dir()) {
+            Ok(path) => {
+                self.status = format!("Respaldo guardado en {}", path.display());
+                self.error = None;
+            }
+            Err(e) => {
+                self.status = "Falló el respaldo".into();
+                self.error = Some(e.to_string());
+            }
         }
     }
 
@@ -368,7 +394,7 @@ impl LefcsApp {
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("presets")
             .resizable(true)
-            .default_size(272.0)
+            .default_size(250.0)
             .frame(
                 Frame::new()
                     .fill(theme::PANEL)
@@ -384,6 +410,15 @@ impl LefcsApp {
                             .color(theme::MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Respaldo").size(11.5)))
+                            .on_hover_text(
+                                "Copia de seguridad de los 160 presets (solo lectura).\nSe guarda en ~/.local/share/l-efcs/backups",
+                            )
+                            .clicked()
+                        {
+                            self.backup_now();
+                        }
                         if ui
                             .add(egui::Button::new(RichText::new("Sincronizar").size(11.5)))
                             .on_hover_text(
@@ -575,27 +610,29 @@ impl LefcsApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
-                    RichText::new("doble clic en un pedal para activarlo")
+                    RichText::new("arrastrá para reordenar · clic para editar · doble clic on/off")
                         .size(10.5)
                         .color(theme::MUTED),
                 );
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         let chain = self.current.chain();
         let mut clicked = None;
         let mut toggled = None;
+        let mut drag_started = None;
+        let mut rows: Vec<(usize, egui::Rect)> = Vec::new();
 
         egui::ScrollArea::horizontal()
             .auto_shrink([false, true])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let mut prev_right: Option<(egui::Pos2, Color32)> = None;
 
-                    for &block in chain.iter() {
+                    for (pos, &block) in chain.iter().enumerate() {
                         let block = block as usize;
                         if block >= preset::BLOCKS.len() {
                             continue;
@@ -608,13 +645,12 @@ impl LefcsApp {
                             );
                             let to = egui::pos2(gap.right(), gap.center().y);
                             widgets::draw_cable(ui.painter(), from, to, tone);
-                            prev_right = Some((to, tone));
                         }
 
                         let width = widgets::card_width(block);
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(width, widgets::CARD_H),
-                            egui::Sense::click(),
+                            egui::Sense::click_and_drag(),
                         );
 
                         let enabled = self.current.enabled(block);
@@ -631,30 +667,37 @@ impl LefcsApp {
                                 .clamp(0.0, 1.0)
                         });
 
+                        let dragging = self.drag_from.is_some();
                         let spec = CardSpec {
                             block,
                             title: preset::BLOCKS[block],
                             model: &model,
                             enabled,
                             selected: self.active_block == block,
-                            hovered: resp.hovered(),
+                            hovered: resp.hovered() && !dragging,
                             knobs,
                         };
                         widgets::draw_card(ui.painter(), rect, &spec);
 
+                        if resp.drag_started() {
+                            drag_started = Some(pos);
+                        }
                         if resp.clicked() {
                             clicked = Some(block);
                         }
                         if resp.double_clicked() {
                             toggled = Some((block, !enabled));
                         }
-                        resp.on_hover_text(format!(
-                            "{}\n{}\nClic: editar · Doble clic: {}",
-                            preset::BLOCKS[block],
-                            model,
-                            if enabled { "desactivar" } else { "activar" }
-                        ));
+                        if !dragging {
+                            resp.on_hover_text(format!(
+                                "{}\n{}\nArrastrá para mover · Clic: editar · Doble clic: {}",
+                                preset::BLOCKS[block],
+                                model,
+                                if enabled { "desactivar" } else { "activar" }
+                            ));
+                        }
 
+                        rows.push((pos, rect));
                         prev_right = Some((
                             egui::pos2(rect.right(), rect.center().y),
                             theme::block_color(block),
@@ -663,12 +706,135 @@ impl LefcsApp {
                 });
             });
 
+        if let Some(pos) = drag_started {
+            self.drag_from = Some(pos);
+            self.drag_to = Some(pos);
+        }
+
+        if let Some(from) = self.drag_from {
+            if let Some(ptr) = ui.ctx().pointer_interact_pos() {
+                let mut target = rows.len();
+                for (i, (_, r)) in rows.iter().enumerate() {
+                    if ptr.x < r.center().x {
+                        target = i;
+                        break;
+                    }
+                }
+                self.drag_to = Some(target);
+
+                if let Some(block) = chain.get(from) {
+                    self.draw_drag_ghost(ui, *block as usize, ptr);
+                }
+
+                // Insertion marker.
+                if let (Some((_, first)), Some((_, last))) = (rows.first(), rows.last()) {
+                    let x = match rows.get(target) {
+                        Some((_, r)) => r.left() - widgets::CARD_GAP * 0.5,
+                        None => last.right() + widgets::CARD_GAP * 0.5,
+                    };
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x, first.top() - 4.0),
+                            egui::pos2(x, last.bottom() + 4.0),
+                        ],
+                        egui::Stroke::new(3.0, theme::BLUE),
+                    );
+                    ui.painter()
+                        .circle_filled(egui::pos2(x, first.top() - 6.0), 3.5, theme::BLUE);
+                }
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+
+            if ui
+                .ctx()
+                .input(|i| i.pointer.any_released() || !i.pointer.primary_down())
+            {
+                let from = from;
+                let to = self.drag_to.unwrap_or(from);
+                self.drag_from = None;
+                self.drag_to = None;
+                if to != from && to != from + 1 {
+                    self.reorder_chain(from, to);
+                }
+            }
+        }
+
         if let Some(block) = clicked {
             self.active_block = block;
         }
         if let Some((block, on)) = toggled {
             self.set_enabled(block, on);
         }
+    }
+
+    /// Move the block at `from` so it lands at insertion slot `to`.
+    fn reorder_chain(&mut self, from: usize, to: usize) {
+        let mut order: Vec<u8> = self.current.chain().to_vec();
+        if from >= order.len() {
+            return;
+        }
+        let block = order.remove(from);
+        let mut insert = if to > from { to - 1 } else { to };
+        insert = insert.min(order.len());
+        order.insert(insert, block);
+
+        let Ok(chain) = <[u8; 11]>::try_from(order) else {
+            return;
+        };
+        if !self.current.set_chain(chain) {
+            return;
+        }
+
+        match self.link.as_mut() {
+            Some(link) => match link.set_chain(chain) {
+                Ok(()) => {
+                    self.status =
+                        "Cadena reordenada en el buffer del pedal (pulsá Guardar para fijarla)"
+                            .into();
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.error = Some(format!("No pude escribir la cadena: {e}"));
+                    // Resync with what the pedal really has.
+                    self.reread_edit_buffer();
+                }
+            },
+            None => {
+                self.status = "Cadena reordenada (offline, sin pedal)".into();
+            }
+        }
+    }
+
+    fn draw_drag_ghost(&self, ui: &mut egui::Ui, block: usize, ptr: egui::Pos2) {
+        if block >= preset::BLOCKS.len() {
+            return;
+        }
+        let tone = theme::block_color(block);
+        let ghost_id = ui.make_persistent_id("chain-drag-ghost");
+        let painter = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Tooltip, ghost_id));
+        let size = egui::vec2(widgets::card_width(block), widgets::CARD_H);
+        let rect = egui::Rect::from_min_size(ptr + egui::vec2(14.0, -size.y * 0.5), size);
+        painter.rect_filled(
+            rect.translate(egui::vec2(0.0, 6.0)),
+            14,
+            egui::Color32::from_black_alpha(120),
+        );
+        painter.rect(
+            rect,
+            14,
+            alpha(theme::CARD_HI, 235),
+            egui::Stroke::new(1.6, tone),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            preset::BLOCKS[block],
+            FontId::proportional(12.5),
+            tone,
+        );
     }
 
     fn block_editor(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {

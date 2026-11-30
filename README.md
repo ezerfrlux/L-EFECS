@@ -12,10 +12,13 @@ Funcional (MVP):
 - Conexión al MK-300 por USB-MIDI (ALSA sequencer vía `midir`).
 - Lista de los 160 presets de fábrica y carga de presets del pedal.
 - Lectura/edición del *edit buffer*: nombre, volumen, BPM, pan.
-- Cadena de 11 bloques (WAH · FX · GATE · DS · AMP · CAB · EQ · MOD · DLY · REV · VOL).
+- Cadena de 11 bloques (WAH · FX · GATE · DS · AMP · CAB · EQ · MOD · DLY · REV · VOL)
+  dibujada como pedales, amplificador y caja; arrastrá un pedal para reordenar la señal.
 - Catálogo de 359 modelos con nombres de perillas y defaults.
 - Cambio de modelo por bloque, on/off y edición de perillas (escribe al buffer en vivo).
 - Guardado en cualquier slot (write bank + COMMIT + verificación de lectura).
+- Respaldo de los 160 presets en un clic (solo lectura) a
+  `~/.local/share/l-efcs/backups`, con manifiesto JSON de nombres.
 - Modo offline: navegación y edición sobre el banco de fábrica sin pedal conectado.
 - Interfaz oscura estilo *tone3000*: cadena dibujada como pedales, amplificador y
   caja reales, cables entre etapas, perillas arrastrables y un bloque por color.
@@ -39,6 +42,17 @@ El pedal debe estar conectado por USB y **la app M-EFCS original cerrada** (no
 comparten el puerto MIDI). En Linux el puerto suele aparecer como
 `MK300 ... MIDI 1` o `USB Composite Device`.
 
+```sh
+l-efcs --backup            # respaldo de solo lectura de los 160 slots
+l-efcs --chain             # muestra el orden de la cadena del buffer
+l-efcs --chain --test      # ida y vuelta reversible del reordenamiento
+l-efcs --probe             # escribe y restaura una perilla (diagnóstico)
+```
+
+El respaldo nunca envía escrituras ni `COMMIT`, así que no puede alterar los
+presets guardados. El reordenamiento por arrastre escribe solo el *edit buffer*
+volátil; para fijarlo hay que pulsar **Guardar**.
+
 ## Cómo funciona
 
 El protocolo es el SysEx de M-EFCS, documentado públicamente en
@@ -53,6 +67,18 @@ checksum, `pack7`/`unpack7`, `COMMIT`, save de 532 bytes).
 - `src/theme.rs`: paleta y estilos (negro/zinc + acentos RGB).
 - `src/widgets.rs`: pedales, amplificador, caja, cables y perillas dibujados a mano.
 - `src/app.rs`: interfaz egui.
+
+## Notas de ingeniería inversa (firmware 76)
+
+- El reordenamiento de la cadena **no** funciona escribiendo los 11 bytes de
+  `0x20` uno por uno (el pedal acusa recibo y los ignora, aunque el firmware 73
+  documentado por la referencia sí los aceptaba). L-EFCS escribe la **imagen
+  completa de 448 bytes** del *edit buffer* (espacio 1), que es lo que hace
+  M-EFCS al arrastrar un pedal.
+- Se verificó con ida y vuelta en el pedal, restaurando la cadena original y
+  comparando después los 160 presets del flash contra el respaldo: idénticos.
+- Las escrituras de perillas, modelo y on/off sí se aplican por separado y se
+  comprueban con un ACK; ninguna escritura se da por buena sin ACK.
 
 ## Créditos y licencia
 

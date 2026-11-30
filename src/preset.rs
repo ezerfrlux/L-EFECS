@@ -118,6 +118,17 @@ impl Preset {
         out
     }
 
+    /// Replace the signal order. The caller must pass a permutation of 0..11.
+    pub fn set_chain(&mut self, chain: [u8; 11]) -> bool {
+        let mut sorted = chain;
+        sorted.sort_unstable();
+        if sorted != [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            return false;
+        }
+        self.raw[OFF_CHAIN..OFF_CHAIN + 11].copy_from_slice(&chain);
+        true
+    }
+
     pub fn enabled(&self, block: usize) -> bool {
         self.raw[enabled_offset(block)] != 0
     }
