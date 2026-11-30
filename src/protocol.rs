@@ -31,7 +31,9 @@ pub const SPACE_COMMIT: u32 = 0xF;
 pub const HEADER_LEN: usize = 14;
 
 /// `F0 00 32 01 08 00 00 00 00 7F 01 F7`
-pub const ACK: [u8; 12] = [0xF0, 0x00, 0x32, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x01, 0xF7];
+pub const ACK: [u8; 12] = [
+    0xF0, 0x00, 0x32, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x7F, 0x01, 0xF7,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -140,7 +142,11 @@ pub enum ParseError {
 }
 
 pub fn parse(frame: &[u8], verify: bool) -> Result<Frame, ParseError> {
-    if frame.len() < 3 || frame[0] != 0xF0 || frame[1..3] != MANUFACTURER || frame[frame.len() - 1] != 0xF7 {
+    if frame.len() < 3
+        || frame[0] != 0xF0
+        || frame[1..3] != MANUFACTURER
+        || frame[frame.len() - 1] != 0xF7
+    {
         return Err(ParseError::NotMk300);
     }
     let body = &frame[3..frame.len() - 1];
@@ -166,7 +172,10 @@ pub fn parse(frame: &[u8], verify: bool) -> Result<Frame, ParseError> {
     if verify {
         let expected = checksum(field, length, space, payload, cmd);
         if ck != expected {
-            return Err(ParseError::BadChecksum { found: ck, expected });
+            return Err(ParseError::BadChecksum {
+                found: ck,
+                expected,
+            });
         }
     }
 
@@ -195,7 +204,14 @@ pub fn write_u8(field: u32, value: u8, space: u32) -> Vec<u8> {
 }
 
 pub fn write_u16(field: u32, value: i16, space: u32) -> Vec<u8> {
-    build(CLS_WRITE, CMD_WRITE_U16, field, 2, space, &value.to_le_bytes())
+    build(
+        CLS_WRITE,
+        CMD_WRITE_U16,
+        field,
+        2,
+        space,
+        &value.to_le_bytes(),
+    )
 }
 
 /// 0-based preset index (editor label `[001]` = 0).
@@ -233,19 +249,58 @@ mod tests {
     use super::*;
 
     const EDITOR: &[(&str, &str)] = &[
-        ("preset vol 60", "F0 00 32 09 51 00 00 00 02 18 00 00 00 21 00 00 00 3C 00 54 04 F7"),
-        ("preset vol 72", "F0 00 32 09 51 00 00 00 02 18 00 00 00 21 00 00 00 48 00 24 04 F7"),
-        ("bpm 111", "F0 00 32 09 51 00 00 00 02 1A 00 00 00 21 00 00 00 6F 00 00 03 F7"),
-        ("bpm 133", "F0 00 32 09 51 00 00 00 02 1A 00 00 00 21 00 00 00 05 01 28 02 F7"),
-        ("wah knob 0 = 70", "F0 00 32 09 51 00 00 00 02 42 00 00 00 21 00 00 00 46 00 04 03 F7"),
-        ("pan R17", "F0 00 32 09 51 00 00 00 02 1C 00 00 00 21 00 00 00 11 00 70 05 F7"),
-        ("wah model 1", "F0 00 32 09 49 00 00 00 02 36 00 00 00 11 00 00 00 01 66 02 F7"),
-        ("fx off", "F0 00 32 09 49 00 00 00 02 2C 00 00 00 11 00 00 00 00 7C 02 F7"),
-        ("poll", "F0 00 32 0D 41 00 00 00 02 00 00 00 00 62 0A 00 00 05 01 F7"),
-        ("read wah params", "F0 00 32 0D 41 00 00 00 02 42 00 00 00 01 03 00 00 11 01 F7"),
-        ("read preset", "F0 00 32 0D 41 00 00 00 02 00 00 00 00 01 38 00 00 2A 00 F7"),
-        ("load preset 2", "F0 00 32 09 49 00 00 00 02 02 00 00 00 1E 00 00 00 01 2E 00 F7"),
-        ("load preset 0", "F0 00 32 09 49 00 00 00 02 00 00 00 00 1E 00 00 00 01 32 00 F7"),
+        (
+            "preset vol 60",
+            "F0 00 32 09 51 00 00 00 02 18 00 00 00 21 00 00 00 3C 00 54 04 F7",
+        ),
+        (
+            "preset vol 72",
+            "F0 00 32 09 51 00 00 00 02 18 00 00 00 21 00 00 00 48 00 24 04 F7",
+        ),
+        (
+            "bpm 111",
+            "F0 00 32 09 51 00 00 00 02 1A 00 00 00 21 00 00 00 6F 00 00 03 F7",
+        ),
+        (
+            "bpm 133",
+            "F0 00 32 09 51 00 00 00 02 1A 00 00 00 21 00 00 00 05 01 28 02 F7",
+        ),
+        (
+            "wah knob 0 = 70",
+            "F0 00 32 09 51 00 00 00 02 42 00 00 00 21 00 00 00 46 00 04 03 F7",
+        ),
+        (
+            "pan R17",
+            "F0 00 32 09 51 00 00 00 02 1C 00 00 00 21 00 00 00 11 00 70 05 F7",
+        ),
+        (
+            "wah model 1",
+            "F0 00 32 09 49 00 00 00 02 36 00 00 00 11 00 00 00 01 66 02 F7",
+        ),
+        (
+            "fx off",
+            "F0 00 32 09 49 00 00 00 02 2C 00 00 00 11 00 00 00 00 7C 02 F7",
+        ),
+        (
+            "poll",
+            "F0 00 32 0D 41 00 00 00 02 00 00 00 00 62 0A 00 00 05 01 F7",
+        ),
+        (
+            "read wah params",
+            "F0 00 32 0D 41 00 00 00 02 42 00 00 00 01 03 00 00 11 01 F7",
+        ),
+        (
+            "read preset",
+            "F0 00 32 0D 41 00 00 00 02 00 00 00 00 01 38 00 00 2A 00 F7",
+        ),
+        (
+            "load preset 2",
+            "F0 00 32 09 49 00 00 00 02 02 00 00 00 1E 00 00 00 01 2E 00 F7",
+        ),
+        (
+            "load preset 0",
+            "F0 00 32 09 49 00 00 00 02 00 00 00 00 1E 00 00 00 01 32 00 F7",
+        ),
     ];
 
     fn hex(s: &str) -> Vec<u8> {
@@ -289,7 +344,13 @@ mod tests {
 
     #[test]
     fn pack_unpack() {
-        for data in [vec![], vec![0x00], vec![0xFF], b"JM-OD\x00".to_vec(), (0..=255u8).collect()] {
+        for data in [
+            vec![],
+            vec![0x00],
+            vec![0xFF],
+            b"JM-OD\x00".to_vec(),
+            (0..=255u8).collect(),
+        ] {
             assert_eq!(unpack7(&pack7(&data)), data);
         }
     }

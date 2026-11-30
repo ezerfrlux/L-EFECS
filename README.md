@@ -3,6 +3,8 @@
 Editor nativo para Linux del pedal **M-VAVE MK-300**, escrito en Rust con `egui`.
 Es un reemplazo libre de la app Windows **M-EFCS** (Flutter), enfocado en el MK-300.
 
+![Interfaz de L-EFCS](assets/screenshot.png)
+
 ## Estado
 
 Funcional (MVP):
@@ -15,6 +17,8 @@ Funcional (MVP):
 - Cambio de modelo por bloque, on/off y edición de perillas (escribe al buffer en vivo).
 - Guardado en cualquier slot (write bank + COMMIT + verificación de lectura).
 - Modo offline: navegación y edición sobre el banco de fábrica sin pedal conectado.
+- Interfaz oscura estilo *tone3000*: cadena dibujada como pedales, amplificador y
+  caja reales, cables entre etapas, perillas arrastrables y un bloque por color.
 
 Pendiente (roadmap):
 
@@ -46,6 +50,8 @@ checksum, `pack7`/`unpack7`, `COMMIT`, save de 532 bytes).
 - `src/preset.rs`: struct de 448 bytes y banco de 160 slots.
 - `src/catalog.rs`: catálogo de modelos (JSON embebido).
 - `src/midi.rs`: transporte y operaciones de alto nivel.
+- `src/theme.rs`: paleta y estilos (negro/zinc + acentos RGB).
+- `src/widgets.rs`: pedales, amplificador, caja, cables y perillas dibujados a mano.
 - `src/app.rs`: interfaz egui.
 
 ## Créditos y licencia

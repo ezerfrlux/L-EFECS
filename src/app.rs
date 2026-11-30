@@ -1,11 +1,13 @@
 //! The L-EFCS egui application.
 
-use eframe::egui;
+use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Stroke};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{self, Catalog};
 use crate::midi::{self, DeviceInfo, MidiLink};
 use crate::preset::{self, Preset};
+use crate::theme::{self, alpha};
+use crate::widgets::{self, CardSpec};
 
 pub struct LefcsApp {
     devices: Vec<DeviceInfo>,
@@ -26,7 +28,9 @@ pub struct LefcsApp {
 }
 
 impl LefcsApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+
         let bank = preset::parse_bank(include_bytes!("../assets/mk300_am4_preset.bin"));
         let current = bank.first().cloned().unwrap_or_else(Preset::empty);
         let mut app = Self {
@@ -51,13 +55,13 @@ impl LefcsApp {
     fn refresh_devices(&mut self) {
         match midi::list_devices() {
             Ok(list) => {
-                if let Some(best) = list
-                    .iter()
-                    .position(|d| {
-                        let n = d.name.to_ascii_lowercase();
-                        n.contains("mk300") || n.contains("mk-300") || n.contains("usb composite") || n.contains("m-vave")
-                    })
-                {
+                if let Some(best) = list.iter().position(|d| {
+                    let n = d.name.to_ascii_lowercase();
+                    n.contains("mk300")
+                        || n.contains("mk-300")
+                        || n.contains("usb composite")
+                        || n.contains("m-vave")
+                }) {
                     self.selected_device = best;
                 } else if self.selected_device >= list.len() {
                     self.selected_device = 0;
@@ -85,7 +89,9 @@ impl LefcsApp {
                         self.current = p;
                         self.error = None;
                     }
-                    Err(e) => self.error = Some(format!("Conectado, pero no pude leer el preset: {e}")),
+                    Err(e) => {
+                        self.error = Some(format!("Conectado, pero no pude leer el preset: {e}"))
+                    }
                 }
                 self.link = Some(link);
                 self.last_poll = None;
@@ -107,15 +113,10 @@ impl LefcsApp {
         self.link.is_some()
     }
 
-    fn set_status_err(&mut self, res: anyhow::Result<()>) {
-        match res {
-            Ok(()) => self.error = None,
-            Err(e) => self.error = Some(e.to_string()),
-        }
-    }
-
     fn poll_status(&mut self) {
-        let Some(link) = self.link.as_mut() else { return };
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
         match link.status() {
             Ok(payload) => {
                 self.device_preset = payload.first().copied();
@@ -215,299 +216,626 @@ impl LefcsApp {
         }
     }
 
-    fn side_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("presets")
-            .resizable(true)
-            .default_size(290.0)
-            .show(ui, |ui| {
-                ui.heading("Presets");
-                ui.label(format!("{} slots", self.bank.len()));
-                if ui
-                    .button("Sincronizar nombres")
-                    .on_hover_text("Lee los 160 slots del pedal para traer sus nombres reales")
-                    .clicked()
-                {
-                    self.sync_presets();
-                }
-                ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut clicked = None;
-                    for (i, p) in self.bank.iter().enumerate() {
-                        let selected = i == self.current_slot;
-                        let label = format!("{:03}  {}", i + 1, p.name());
-                        if ui.selectable_label(selected, label).clicked() {
-                            clicked = Some(i);
-                        }
-                    }
-                    if let Some(i) = clicked {
-                        self.load_slot(i);
-                    }
-                });
-            });
+    fn set_enabled(&mut self, block: usize, on: bool) {
+        self.current.set_enabled(block, on);
+        if let Some(link) = self.link.as_mut() {
+            if let Err(e) = link.set_enabled(block, on) {
+                self.error = Some(e.to_string());
+            }
+        }
     }
 
+    // ---------------------------------------------------------------- chrome
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(egui::RichText::new("L-EFCS").strong());
-                ui.separator();
-                ui.label("Puerto:");
-                let selected_name = self
-                    .devices
-                    .get(self.selected_device)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "<ninguno>".into());
-                egui::ComboBox::from_id_salt("device")
-                    .selected_text(selected_name)
-                    .width(320.0)
-                    .show_ui(ui, |ui| {
-                        for (i, d) in self.devices.iter().enumerate() {
-                            ui.selectable_value(&mut self.selected_device, i, &d.name);
-                        }
-                    });
-                if ui.button("↻").on_hover_text("Buscar puertos MIDI").clicked() {
-                    self.refresh_devices();
-                }
-                if self.connected() {
-                    if ui.button("Desconectar").clicked() {
-                        self.disconnect();
+        egui::Panel::top("top")
+            .frame(
+                Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Brand mark: three little stacked bars, TONE3000-style.
+                    let (mark, _) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 26.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    for (i, c) in [theme::BLUE, theme::VIOLET, theme::ORANGE]
+                        .iter()
+                        .enumerate()
+                    {
+                        let h = 26.0 - i as f32 * 7.0;
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(mark.left() + i as f32 * 7.0, mark.bottom() - h),
+                            egui::vec2(5.0, h),
+                        );
+                        p.rect_filled(rect, 2, *c);
                     }
-                } else if ui.button("Conectar").clicked() {
-                    self.connect();
-                }
-                ui.separator();
-                if ui
-                    .button("Estado")
-                    .on_hover_text("Leer el bloque global (preset actual)")
-                    .clicked()
-                {
-                    self.poll_status();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(&self.status).weak());
+
+                    ui.label(RichText::new("L-EFCS").size(19.0).strong());
+                    ui.label(
+                        RichText::new("MK-300")
+                            .size(11.0)
+                            .color(theme::MUTED)
+                            .strong(),
+                    );
+
+                    ui.add_space(14.0);
+                    ui.separator();
+
+                    let dot = if self.connected() {
+                        theme::GREEN
+                    } else {
+                        theme::MUTED
+                    };
+                    ui.colored_label(dot, "●");
+                    let selected_name = self
+                        .devices
+                        .get(self.selected_device)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| "<ningún puerto>".into());
+                    egui::ComboBox::from_id_salt("device")
+                        .selected_text(RichText::new(selected_name).size(12.5))
+                        .width(300.0)
+                        .show_ui(ui, |ui| {
+                            for (i, d) in self.devices.iter().enumerate() {
+                                ui.selectable_value(&mut self.selected_device, i, &d.name);
+                            }
+                        });
+
+                    if ui
+                        .add(egui::Button::new("↻").frame(false))
+                        .on_hover_text("Buscar puertos MIDI")
+                        .clicked()
+                    {
+                        self.refresh_devices();
+                    }
+
+                    if self.connected() {
+                        if ui.button("Desconectar").clicked() {
+                            self.disconnect();
+                        }
+                    } else if ui.button("Conectar").clicked() {
+                        self.connect();
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Acerca de").clicked() {
+                            self.show_about = true;
+                        }
+                        ui.label(RichText::new(&self.status).size(11.5).color(theme::MUTED));
+                    });
                 });
             });
-        });
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot, color) = if self.connected() {
-                    ("●", egui::Color32::from_rgb(80, 200, 120))
-                } else {
-                    ("●", egui::Color32::from_rgb(160, 160, 160))
-                };
-                ui.colored_label(color, dot);
-                ui.label(if self.connected() {
-                    "MIDI conectado"
-                } else {
-                    "Sin conexión (modo edición offline)"
+        egui::Panel::bottom("status")
+            .frame(
+                Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(Margin::symmetric(14, 6))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let color = if self.connected() {
+                        theme::GREEN
+                    } else {
+                        theme::MUTED
+                    };
+                    ui.colored_label(color, "●");
+                    ui.label(
+                        RichText::new(if self.connected() {
+                            "MIDI conectado"
+                        } else {
+                            "Sin conexión · modo edición offline"
+                        })
+                        .size(11.5)
+                        .color(theme::MUTED),
+                    );
+                    if let Some(idx) = self.device_preset {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("Pedal en slot {:03}", idx as usize + 1))
+                                .size(11.5)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    if let Some(err) = &self.error {
+                        ui.separator();
+                        ui.label(RichText::new(err).size(11.5).color(theme::RED));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(t) = self.last_poll {
+                            ui.label(
+                                RichText::new(format!("poll {:.1}s", t.elapsed().as_secs_f32()))
+                                    .size(11.0)
+                                    .color(theme::MUTED),
+                            );
+                        }
+                        ui.label(
+                            RichText::new("protocolo SysEx M-EFCS")
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        );
+                    });
                 });
-                if let Some(idx) = self.device_preset {
-                    ui.separator();
-                    ui.label(format!("Pedal: preset [{}]", idx as usize + 1));
-                }
-                if let Some(t) = self.last_poll {
-                    ui.label(format!("· poll {:.1?}", t.elapsed()));
-                }
-                if let Some(err) = &self.error {
-                    ui.separator();
-                    ui.colored_label(egui::Color32::from_rgb(230, 100, 100), err);
-                }
             });
-        });
     }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("presets")
+            .resizable(true)
+            .default_size(272.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::PANEL)
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PRESETS")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Sincronizar").size(11.5)))
+                            .on_hover_text(
+                                "Lee los 160 slots del pedal para traer sus nombres reales",
+                            )
+                            .clicked()
+                        {
+                            self.sync_presets();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut clicked = None;
+                        for (i, p) in self.bank.iter().enumerate() {
+                            let selected = i == self.current_slot;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width() - 10.0, 30.0),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter();
+                            let fill = if selected {
+                                alpha(theme::BLUE, 55)
+                            } else if resp.hovered() {
+                                theme::CARD_HI
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            painter.rect_filled(rect, 8, fill);
+                            if selected {
+                                painter.rect_filled(
+                                    egui::Rect::from_min_size(
+                                        rect.min,
+                                        egui::vec2(3.0, rect.height()),
+                                    ),
+                                    2,
+                                    theme::BLUE,
+                                );
+                            }
+                            painter.text(
+                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{:03}", i + 1),
+                                FontId::monospace(11.0),
+                                if selected { theme::BLUE } else { theme::MUTED },
+                            );
+                            painter.text(
+                                egui::pos2(rect.left() + 46.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                widgets::elide(&p.name(), 17),
+                                FontId::proportional(12.5),
+                                if selected { theme::TEXT } else { theme::TEXT },
+                            );
+                            if resp.clicked() {
+                                clicked = Some(i);
+                            }
+                        }
+                        if let Some(i) = clicked {
+                            self.load_slot(i);
+                        }
+                    });
+            });
+    }
+
+    // ---------------------------------------------------------------- main
 
     fn central(&mut self, ui: &mut egui::Ui) {
         let catalog = catalog::catalog();
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.preset_header(ui);
-            ui.add_space(6.0);
-            self.chain_bar(ui, catalog);
-            ui.add_space(8.0);
-            self.block_editor(ui, catalog);
-        });
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(18, 14)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.preset_header(ui);
+                        ui.add_space(12.0);
+                        self.chain_bar(ui, catalog);
+                        ui.add_space(14.0);
+                        self.block_editor(ui, catalog);
+                        ui.add_space(16.0);
+                    });
+            });
     }
 
     fn preset_header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(format!("Slot {:03}", self.current_slot + 1));
-            let mut name = self.current.name();
-            if ui
-                .add(egui::TextEdit::singleline(&mut name).desired_width(220.0))
-                .changed()
-            {
-                self.current.set_name(&name);
-            }
-            ui.separator();
-            ui.label("Vol");
-            let mut vol = self.current.volume() as i32;
-            if ui.add(egui::Slider::new(&mut vol, 0..=100)).changed() {
-                self.current.set_volume(vol as i16);
-                if let Some(link) = self.link.as_mut() {
-                    let _ = link.set_volume(vol as i16);
-                }
-            }
-            ui.label("BPM");
-            let mut bpm = self.current.bpm() as i32;
-            if ui.add(egui::Slider::new(&mut bpm, 40..=240)).changed() {
-                self.current.set_bpm(bpm as i16);
-                if let Some(link) = self.link.as_mut() {
-                    let _ = link.set_bpm(bpm as i16);
-                }
-            }
-            ui.label("Pan");
-            let mut pan = self.current.pan() as i32;
-            if ui.add(egui::Slider::new(&mut pan, -50..=50)).changed() {
-                self.current.set_pan(pan as i16);
-                if let Some(link) = self.link.as_mut() {
-                    let _ = link.set_pan(pan as i16);
-                }
-            }
-        });
+        let slot_color = theme::block_color(self.active_block);
+        Frame::new()
+            .fill(theme::CARD)
+            .corner_radius(16)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                let name_w = (ui.available_width() - 400.0).clamp(130.0, 380.0);
+                ui.horizontal(|ui| {
+                    let (badge, _) =
+                        ui.allocate_exact_size(egui::vec2(64.0, 42.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(badge, 10, alpha(slot_color, 40));
+                    p.text(
+                        badge.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{:03}", self.current_slot + 1),
+                        FontId::monospace(19.0),
+                        theme::TEXT,
+                    );
 
-        ui.horizontal(|ui| {
-            if ui.button("Leer del pedal").clicked() {
-                self.reread_edit_buffer();
-            }
-            ui.separator();
-            ui.label("Guardar en slot");
-            ui.add(egui::DragValue::new(&mut self.save_slot).range(1..=160));
-            if ui.button("Guardar").clicked() {
-                self.save_to_slot();
-            }
-            ui.separator();
-            if ui.button("Acerca de").clicked() {
-                self.show_about = true;
-            }
-        });
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("PRESET")
+                                .size(9.5)
+                                .strong()
+                                .color(theme::MUTED),
+                        );
+                        let mut name = self.current.name();
+                        let resp = ui.add_sized(
+                            [name_w, 28.0],
+                            egui::TextEdit::singleline(&mut name)
+                                .font(FontId::proportional(22.0))
+                                .frame(Frame::NONE)
+                                .margin(Margin::ZERO),
+                        );
+                        if resp.changed() {
+                            self.current.set_name(&name);
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Guardar").clicked() {
+                            self.save_to_slot();
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut self.save_slot)
+                                .range(1..=160)
+                                .prefix("slot "),
+                        );
+                        if ui.button("Leer pedal").clicked() {
+                            self.reread_edit_buffer();
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                Frame::new()
+                    .fill(theme::BG)
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            knob_line(ui, "VOL", self.current.volume(), theme::GREEN, |v| {
+                                self.current.set_volume(v);
+                                if let Some(link) = self.link.as_mut() {
+                                    let _ = link.set_volume(v);
+                                }
+                            });
+                            ui.separator();
+                            knob_line(ui, "BPM", self.current.bpm(), theme::AMBER, |v| {
+                                self.current.set_bpm(v);
+                                if let Some(link) = self.link.as_mut() {
+                                    let _ = link.set_bpm(v);
+                                }
+                            });
+                            ui.separator();
+                            knob_line(ui, "PAN", self.current.pan(), theme::CYAN, |v| {
+                                self.current.set_pan(v);
+                                if let Some(link) = self.link.as_mut() {
+                                    let _ = link.set_pan(v);
+                                }
+                            });
+                        });
+                    });
+            });
     }
 
     fn chain_bar(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
-        ui.horizontal_wrapped(|ui| {
-            for (pos, &block) in self.current.chain().iter().enumerate() {
-                let block = block as usize;
-                if block >= preset::BLOCKS.len() {
-                    continue;
-                }
-                if pos > 0 {
-                    ui.label("›");
-                }
-                let enabled = self.current.enabled(block);
-                let label = format!(
-                    "{} {}",
-                    preset::BLOCKS[block],
-                    if enabled { "●" } else { "○" }
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("CADENA DE EFECTOS")
+                    .size(11.0)
+                    .strong()
+                    .color(theme::MUTED),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("doble clic en un pedal para activarlo")
+                        .size(10.5)
+                        .color(theme::MUTED),
                 );
-                let mut text = egui::RichText::new(label);
-                if !enabled {
-                    text = text.weak();
-                }
-                let resp = ui.selectable_label(self.active_block == block, text);
-                if resp.clicked() {
-                    self.active_block = block;
-                }
-                let model = catalog.model_name(block, self.current.model(block));
-                resp.on_hover_text(model);
-            }
+            });
         });
+        ui.add_space(6.0);
+
+        let chain = self.current.chain();
+        let mut clicked = None;
+        let mut toggled = None;
+
+        egui::ScrollArea::horizontal()
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut prev_right: Option<(egui::Pos2, Color32)> = None;
+
+                    for &block in chain.iter() {
+                        let block = block as usize;
+                        if block >= preset::BLOCKS.len() {
+                            continue;
+                        }
+
+                        if let Some((from, tone)) = prev_right {
+                            let (gap, _) = ui.allocate_exact_size(
+                                egui::vec2(widgets::CARD_GAP, widgets::CARD_H),
+                                egui::Sense::hover(),
+                            );
+                            let to = egui::pos2(gap.right(), gap.center().y);
+                            widgets::draw_cable(ui.painter(), from, to, tone);
+                            prev_right = Some((to, tone));
+                        }
+
+                        let width = widgets::card_width(block);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(width, widgets::CARD_H),
+                            egui::Sense::click(),
+                        );
+
+                        let enabled = self.current.enabled(block);
+                        let model = catalog.model_name(block, self.current.model(block));
+
+                        let cat_model = catalog.model(block, self.current.model(block));
+                        let knobs = [0usize, 1, 2].map(|k| {
+                            let knob_name = cat_model
+                                .map(|m| m.knob_name(k))
+                                .unwrap_or_else(|| String::from("Knob"));
+                            let (lo, hi) = knob_range(block, &knob_name);
+                            let span = (hi - lo).max(1) as f32;
+                            ((self.current.knob(block, k) as f32 - lo as f32) / span)
+                                .clamp(0.0, 1.0)
+                        });
+
+                        let spec = CardSpec {
+                            block,
+                            title: preset::BLOCKS[block],
+                            model: &model,
+                            enabled,
+                            selected: self.active_block == block,
+                            hovered: resp.hovered(),
+                            knobs,
+                        };
+                        widgets::draw_card(ui.painter(), rect, &spec);
+
+                        if resp.clicked() {
+                            clicked = Some(block);
+                        }
+                        if resp.double_clicked() {
+                            toggled = Some((block, !enabled));
+                        }
+                        resp.on_hover_text(format!(
+                            "{}\n{}\nClic: editar · Doble clic: {}",
+                            preset::BLOCKS[block],
+                            model,
+                            if enabled { "desactivar" } else { "activar" }
+                        ));
+
+                        prev_right = Some((
+                            egui::pos2(rect.right(), rect.center().y),
+                            theme::block_color(block),
+                        ));
+                    }
+                });
+            });
+
+        if let Some(block) = clicked {
+            self.active_block = block;
+        }
+        if let Some((block, on)) = toggled {
+            self.set_enabled(block, on);
+        }
     }
 
     fn block_editor(&mut self, ui: &mut egui::Ui, catalog: &Catalog) {
         let block = self.active_block.min(preset::BLOCKS.len() - 1);
-        ui.horizontal(|ui| {
-            ui.heading(preset::BLOCKS[block]);
-            let mut on = self.current.enabled(block);
-            if ui.checkbox(&mut on, "activo").changed() {
-                self.current.set_enabled(block, on);
-                if let Some(link) = self.link.as_mut() {
-                    let _ = link.set_enabled(block, on);
-                }
-            }
-        });
-
+        let tone = theme::block_color(block);
         let model_index = self.current.model(block);
         let model_name = catalog.model_name(block, model_index);
-        let models: Vec<(u8, String)> = catalog
-            .block(block)
-            .map(|b| b.models.iter().map(|m| (m.index, m.name.clone())).collect())
-            .unwrap_or_default();
+        let enabled = self.current.enabled(block);
 
-        let mut chosen = model_index;
-        egui::ComboBox::from_id_salt(format!("model-{block}"))
-            .selected_text(model_name)
-            .width(320.0)
-            .show_ui(ui, |ui| {
-                for (idx, name) in &models {
-                    ui.selectable_value(&mut chosen, *idx, name);
-                }
-            });
-        if chosen != model_index {
-            self.current.set_model(block, chosen);
-            if let Some(link) = self.link.as_mut() {
-                if let Err(e) = link.set_model(block, chosen) {
-                    self.error = Some(e.to_string());
-                } else {
-                    // The pedal resets this block's knobs to the model defaults.
-                    match link.read_block_knobs(block) {
-                        Ok(knobs) => {
-                            for (k, v) in knobs.iter().enumerate() {
-                                self.current.set_knob(block, k, *v);
+        Frame::new()
+            .fill(theme::CARD)
+            .corner_radius(16)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .inner_margin(Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (chip, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(chip.center(), 5.0, tone);
+                    ui.label(RichText::new(preset::BLOCKS[block]).size(17.0).strong());
+                    ui.label(
+                        RichText::new(format!("#{block:02}"))
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+
+                    ui.add_space(10.0);
+                    let mut on = enabled;
+                    if ui
+                        .add(
+                            egui::Button::new(if on { "● ACTIVO" } else { "○ BYPASS" })
+                                .fill(if on { alpha(tone, 45) } else { theme::BG }),
+                        )
+                        .clicked()
+                    {
+                        on = !on;
+                        self.set_enabled(block, on);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let models: Vec<(u8, String)> = catalog
+                            .block(block)
+                            .map(|b| b.models.iter().map(|m| (m.index, m.name.clone())).collect())
+                            .unwrap_or_default();
+                        let mut chosen = model_index;
+                        egui::ComboBox::from_id_salt(format!("model-{block}"))
+                            .selected_text(RichText::new(model_name.clone()).size(12.5))
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, name) in &models {
+                                    ui.selectable_value(&mut chosen, *idx, name);
+                                }
+                            });
+                        if chosen != model_index {
+                            self.change_model(block, chosen);
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                let model = catalog.model(block, self.current.model(block));
+                let knob_count = model
+                    .map(|m| m.knobs.len().max(1))
+                    .unwrap_or(8)
+                    .min(preset::KNOBS_PER_BLOCK);
+                let cols = ((ui.available_width() / 112.0).floor() as usize).clamp(1, 6);
+
+                egui::Grid::new(format!("knobs-{block}"))
+                    .num_columns(cols)
+                    .spacing([6.0, 6.0])
+                    .show(ui, |ui| {
+                        for k in 0..knob_count {
+                            let label = model
+                                .map(|m| m.knob_name(k))
+                                .unwrap_or_else(|| format!("Knob {}", k + 1));
+                            let (lo, hi) = knob_range(block, &label);
+                            let default = model.map(|m| m.default_value(k) as i32).unwrap_or(50);
+                            let mut value = self.current.knob(block, k) as i32;
+                            if widgets::knob_widget(
+                                ui,
+                                &mut value,
+                                lo,
+                                hi,
+                                default,
+                                &label,
+                                suffix(block, &label),
+                                tone,
+                            ) {
+                                self.current.set_knob(block, k, value as i16);
+                                self.send_knob(block, k, value as i16);
+                            }
+                            if (k + 1) % cols == 0 {
+                                ui.end_row();
                             }
                         }
-                        Err(e) => self.error = Some(format!("Knobs no releídos: {e}")),
-                    }
-                }
-            }
-        }
+                    });
 
-        ui.add_space(8.0);
-        let model = catalog.model(block, self.current.model(block));
-        let knob_count = model.map(|m| m.knobs.len().max(1)).unwrap_or(8);
-        egui::Grid::new(format!("knobs-{block}"))
-            .num_columns(2)
-            .spacing([16.0, 10.0])
-            .show(ui, |ui| {
-                for k in 0..knob_count.min(preset::KNOBS_PER_BLOCK) {
-                    let label = model
-                        .map(|m| m.knob_name(k))
-                        .unwrap_or_else(|| format!("Knob {}", k + 1));
-                    let (lo, hi) = knob_range(block, &label);
-                    let mut value = self.current.knob(block, k) as i32;
-                    ui.label(label.clone());
-                    let changed = ui
-                        .add(egui::Slider::new(&mut value, lo..=hi).suffix(suffix(block, &label)))
-                        .changed();
-                    if changed {
-                        self.current.set_knob(block, k, value as i16);
-                        self.send_knob(block, k, value as i16);
-                    }
-                    ui.end_row();
-                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Arrastrá una perilla para ajustar · doble clic para volver al default",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
             });
 
         if self.show_about {
-            let mut open = self.show_about;
-            egui::Window::new("Acerca de L-EFCS")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label("L-EFCS — editor nativo para M-VAVE MK-300");
-                    ui.label("Rust + egui · protocolo SysEx de M-EFCS");
-                    ui.label("Datos de catálogo: jpfaria/mvave (MIT)");
-                    ui.label("No afiliado a M-VAVE.");
-                });
-            self.show_about = open;
+            self.about_window(ui);
         }
+    }
+
+    fn change_model(&mut self, block: usize, chosen: u8) {
+        self.current.set_model(block, chosen);
+        if let Some(link) = self.link.as_mut() {
+            if let Err(e) = link.set_model(block, chosen) {
+                self.error = Some(e.to_string());
+            } else {
+                // The pedal resets this block's knobs to the model defaults.
+                match link.read_block_knobs(block) {
+                    Ok(knobs) => {
+                        for (k, v) in knobs.iter().enumerate() {
+                            self.current.set_knob(block, k, *v);
+                        }
+                    }
+                    Err(e) => self.error = Some(format!("Knobs no releídos: {e}")),
+                }
+            }
+        }
+    }
+
+    fn about_window(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.show_about;
+        egui::Window::new("Acerca de L-EFCS")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ui.ctx(), |ui| {
+                ui.label(RichText::new("L-EFCS").size(22.0).strong());
+                ui.label("Editor nativo para Linux del M-VAVE MK-300.");
+                ui.add_space(6.0);
+                ui.label(RichText::new("Rust + egui").color(theme::MUTED));
+                ui.label(RichText::new("Protocolo SysEx de M-EFCS").color(theme::MUTED));
+                ui.label(
+                    RichText::new("Catálogo y banco: jpfaria/mvave (MIT)").color(theme::MUTED),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("No afiliado a M-VAVE.")
+                        .small()
+                        .color(theme::MUTED),
+                );
+            });
+        self.show_about = open;
     }
 }
 
 impl eframe::App for LefcsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Refresh the global status once per second while connected.
-        if self.connected() && self.last_poll.map(|t| t.elapsed() > Duration::from_secs(1)).unwrap_or(true) {
+        if self.connected()
+            && self
+                .last_poll
+                .map(|t| t.elapsed() > Duration::from_secs(1))
+                .unwrap_or(true)
+        {
             self.poll_status();
         }
         if self.connected() {
@@ -518,6 +846,23 @@ impl eframe::App for LefcsApp {
         self.side_panel(ui);
         self.status_bar(ui);
         self.central(ui);
+    }
+}
+
+/// A compact labelled slider for the global preset values.
+fn knob_line(ui: &mut egui::Ui, label: &str, value: i16, color: Color32, mut set: impl FnMut(i16)) {
+    ui.label(RichText::new(label).size(10.0).strong().color(color));
+    let mut v = value as i32;
+    let (lo, hi) = match label {
+        "BPM" => (40, 240),
+        "PAN" => (-50, 50),
+        _ => (0, 100),
+    };
+    if ui
+        .add(egui::Slider::new(&mut v, lo..=hi).show_value(true))
+        .changed()
+    {
+        set(v as i16);
     }
 }
 

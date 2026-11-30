@@ -80,7 +80,9 @@ impl Preset {
     pub fn name(&self) -> String {
         let bytes = &self.raw[OFF_NAME..OFF_NAME + 20];
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end]).trim_end().to_string()
+        String::from_utf8_lossy(&bytes[..end])
+            .trim_end()
+            .to_string()
     }
 
     pub fn set_name(&mut self, name: &str) {
@@ -147,7 +149,9 @@ impl Preset {
 
 /// Split a bank file (`mk300_am4_preset.bin` = 160 x 448 + "PATCHEND").
 pub fn parse_bank(data: &[u8]) -> Vec<Preset> {
-    data.chunks_exact(SIZE).map(|c| Preset::from_bytes(c).unwrap()).collect()
+    data.chunks_exact(SIZE)
+        .map(|c| Preset::from_bytes(c).unwrap())
+        .collect()
 }
 
 #[cfg(test)]
