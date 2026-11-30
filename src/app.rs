@@ -160,6 +160,32 @@ impl LefcsApp {
         }
     }
 
+    /// Read all 160 slot images so the list shows the names stored in the pedal.
+    fn sync_presets(&mut self) {
+        let Some(link) = self.link.as_mut() else {
+            self.error = Some("Conectá el pedal para sincronizar".into());
+            return;
+        };
+        let mut read = Vec::with_capacity(preset::SLOTS);
+        for slot in 0..preset::SLOTS {
+            match link.read_slot(slot) {
+                Ok(p) => read.push(p),
+                Err(e) => {
+                    self.error = Some(format!("Sincronización cortada en slot {}: {e}", slot + 1));
+                    break;
+                }
+            }
+        }
+        let n = read.len();
+        for (dst, p) in self.bank.iter_mut().zip(read) {
+            *dst = p;
+        }
+        if n == preset::SLOTS {
+            self.error = None;
+            self.status = format!("{n} presets sincronizados");
+        }
+    }
+
     fn save_to_slot(&mut self) {
         let Some(link) = self.link.as_mut() else {
             self.error = Some("Conectá el pedal para guardar".into());
@@ -196,6 +222,13 @@ impl LefcsApp {
             .show(ui, |ui| {
                 ui.heading("Presets");
                 ui.label(format!("{} slots", self.bank.len()));
+                if ui
+                    .button("Sincronizar nombres")
+                    .on_hover_text("Lee los 160 slots del pedal para traer sus nombres reales")
+                    .clicked()
+                {
+                    self.sync_presets();
+                }
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut clicked = None;
