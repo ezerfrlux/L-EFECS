@@ -315,6 +315,7 @@ impl MidiLink {
     }
 
     /// Attempt to write several bytes at once (length > 1, one u8 command).
+    #[allow(dead_code)]
     pub fn write_bytes_bulk(&mut self, field: u32, data: &[u8]) -> Result<()> {
         let frame = protocol::build(
             protocol::CLS_WRITE,

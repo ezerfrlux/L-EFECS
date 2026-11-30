@@ -23,9 +23,15 @@ pub struct LefcsApp {
     status: String,
     error: Option<String>,
     last_poll: Option<Instant>,
+    /// Last time the MIDI port list was rescanned while disconnected.
+    last_scan: Option<Instant>,
     device_preset: Option<u8>,
     save_slot: usize,
     show_about: bool,
+    /// Firmware version reported by the pedal (last byte of the status block).
+    firmware: Option<u8>,
+    /// Probed firmware version per device while scanning.
+    versions: Vec<Option<u8>>,
 
     /// Index in the chain that is being dragged, and the insertion slot.
     drag_from: Option<usize>,
@@ -36,48 +42,68 @@ impl LefcsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
 
-        let bank = preset::parse_bank(include_bytes!("../assets/mk300_am4_preset.bin"));
-        let current = bank.first().cloned().unwrap_or_else(Preset::empty);
+        // The preset bank is only populated from the pedal on connect.
         let mut app = Self {
             devices: Vec::new(),
             selected_device: 0,
             link: None,
-            bank,
-            current,
+            bank: Vec::new(),
+            current: Preset::empty(),
             current_slot: 0,
             active_block: 4,
             status: "Desconectado".into(),
             error: None,
             last_poll: None,
+            last_scan: Some(Instant::now()),
             device_preset: None,
             save_slot: 1,
             show_about: false,
+            firmware: None,
+            versions: Vec::new(),
             drag_from: None,
             drag_to: None,
         };
         app.refresh_devices();
+        // Convenience for development/demos: connect right away.
+        if std::env::var_os("L_EFCS_AUTOCONNECT").is_some() && app.has_mk300() {
+            app.connect();
+        }
         app
     }
 
     fn refresh_devices(&mut self) {
         match midi::list_devices() {
             Ok(list) => {
-                if let Some(best) = list.iter().position(|d| {
-                    let n = d.name.to_ascii_lowercase();
-                    n.contains("mk300")
-                        || n.contains("mk-300")
-                        || n.contains("usb composite")
-                        || n.contains("m-vave")
-                }) {
+                if let Some(best) = list.iter().position(|d| device_is_mk300(&d.name)) {
                     self.selected_device = best;
                 } else if self.selected_device >= list.len() {
                     self.selected_device = 0;
                 }
+                // Probe the firmware version of compatible devices, like M-EFCS
+                // does while it lists them ("Identifying…" → "v76").
+                let previous = std::mem::take(&mut self.versions);
+                self.versions = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| {
+                        if !device_is_mk300(&d.name) {
+                            return None;
+                        }
+                        // Keep an already-probed version; only open the port
+                        // once per device so rescanning is cheap and quiet.
+                        previous
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .or_else(|| probe_version(d))
+                    })
+                    .collect();
                 self.devices = list;
                 self.error = None;
             }
             Err(e) => {
                 self.devices.clear();
+                self.versions.clear();
                 self.error = Some(format!("No se pudieron listar los puertos MIDI: {e}"));
             }
         }
@@ -88,36 +114,73 @@ impl LefcsApp {
             self.error = Some("No hay ningún puerto MIDI seleccionado".into());
             return;
         };
-        match MidiLink::open(&dev) {
-            Ok(mut link) => {
-                self.status = format!("Conectado a {}", dev.name);
-                match link.read_preset() {
-                    Ok(p) => {
-                        self.current = p;
-                        self.error = None;
-                    }
-                    Err(e) => {
-                        self.error = Some(format!("Conectado, pero no pude leer el preset: {e}"))
-                    }
-                }
-                self.link = Some(link);
-                self.last_poll = None;
-            }
+        let mut link = match MidiLink::open(&dev) {
+            Ok(link) => link,
             Err(e) => {
                 self.error = Some(format!("No pude conectar: {e}"));
                 self.link = None;
+                return;
             }
+        };
+
+        // The status block tells us the firmware version and the active slot.
+        let status_payload = match link.status() {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(format!(
+                    "El puerto no respondió. ¿Está encendido el pedal y cerrada la app M-EFCS? ({e})"
+                ));
+                self.link = None;
+                return;
+            }
+        };
+        let version = status_payload.last().copied();
+        let slot = status_payload.first().copied().unwrap_or(0) as usize;
+
+        match link.read_preset() {
+            Ok(p) => {
+                self.current = p;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("No pude leer el preset actual: {e}")),
         }
+
+        self.firmware = version;
+        if let Some(v) = self.versions.get_mut(self.selected_device) {
+            *v = version;
+        }
+        self.link = Some(link);
+        self.last_poll = Some(Instant::now());
+        self.current_slot = slot.min(preset::SLOTS.saturating_sub(1));
+        self.device_preset = Some(self.current_slot as u8);
+        self.status = match version {
+            Some(v) => format!("Conectado a {} · v{v}", dev.name),
+            None => format!("Conectado a {}", dev.name),
+        };
+
+        // Bring the 160 stored presets from the pedal (read-only) so the list
+        // always reflects this exact MK-300.
+        self.sync_presets();
     }
 
     fn disconnect(&mut self) {
         self.link = None;
-        self.status = "Desconectado".into();
+        self.bank.clear();
+        self.current = Preset::empty();
+        self.current_slot = 0;
         self.device_preset = None;
+        self.firmware = None;
+        self.drag_from = None;
+        self.drag_to = None;
+        self.status = "Desconectado".into();
     }
 
     fn connected(&self) -> bool {
         self.link.is_some()
+    }
+
+    fn has_mk300(&self) -> bool {
+        self.devices.iter().any(|d| device_is_mk300(&d.name))
     }
 
     fn poll_status(&mut self) {
@@ -185,9 +248,7 @@ impl LefcsApp {
             }
         }
         let n = read.len();
-        for (dst, p) in self.bank.iter_mut().zip(read) {
-            *dst = p;
-        }
+        self.bank = read;
         if n == preset::SLOTS {
             self.error = None;
             self.status = format!("{n} presets sincronizados");
@@ -296,41 +357,36 @@ impl LefcsApp {
                         theme::MUTED
                     };
                     ui.colored_label(dot, "●");
-                    let selected_name = self
-                        .devices
-                        .get(self.selected_device)
-                        .map(|d| d.name.clone())
-                        .unwrap_or_else(|| "<ningún puerto>".into());
-                    egui::ComboBox::from_id_salt("device")
-                        .selected_text(RichText::new(selected_name).size(12.5))
-                        .width(300.0)
-                        .show_ui(ui, |ui| {
-                            for (i, d) in self.devices.iter().enumerate() {
-                                ui.selectable_value(&mut self.selected_device, i, &d.name);
-                            }
-                        });
-
-                    if ui
-                        .add(egui::Button::new("↻").frame(false))
-                        .on_hover_text("Buscar puertos MIDI")
-                        .clicked()
-                    {
-                        self.refresh_devices();
-                    }
 
                     if self.connected() {
+                        let name = self
+                            .devices
+                            .get(self.selected_device)
+                            .map(|d| short_name(&d.name))
+                            .unwrap_or_else(|| "MK-300".into());
+                        ui.label(RichText::new(name).size(12.5).strong());
+                        if let Some(v) = self.firmware {
+                            ui.label(
+                                RichText::new(format!("v{v}"))
+                                    .size(11.0)
+                                    .color(theme::GREEN),
+                            );
+                        }
                         if ui.button("Desconectar").clicked() {
                             self.disconnect();
                         }
-                    } else if ui.button("Conectar").clicked() {
-                        self.connect();
+                    } else {
+                        ui.label(
+                            RichText::new("Sin pedal conectado")
+                                .size(12.0)
+                                .color(theme::MUTED),
+                        );
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Acerca de").clicked() {
                             self.show_about = true;
                         }
-                        ui.label(RichText::new(&self.status).size(11.5).color(theme::MUTED));
                     });
                 });
             });
@@ -352,40 +408,28 @@ impl LefcsApp {
                         theme::MUTED
                     };
                     ui.colored_label(color, "●");
-                    ui.label(
-                        RichText::new(if self.connected() {
-                            "MIDI conectado"
-                        } else {
-                            "Sin conexión · modo edición offline"
-                        })
-                        .size(11.5)
-                        .color(theme::MUTED),
-                    );
-                    if let Some(idx) = self.device_preset {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("Pedal en slot {:03}", idx as usize + 1))
-                                .size(11.5)
-                                .color(theme::MUTED),
-                        );
-                    }
-                    if let Some(err) = &self.error {
-                        ui.separator();
-                        ui.label(RichText::new(err).size(11.5).color(theme::RED));
-                    }
+                    let left = if let Some(err) = &self.error {
+                        RichText::new(err).size(11.5).color(theme::RED)
+                    } else {
+                        RichText::new(&self.status).size(11.5).color(theme::MUTED)
+                    };
+                    ui.add(egui::Label::new(left).truncate());
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(t) = self.last_poll {
-                            ui.label(
-                                RichText::new(format!("poll {:.1}s", t.elapsed().as_secs_f32()))
-                                    .size(11.0)
-                                    .color(theme::MUTED),
+                        if self.connected() {
+                            let slot = self
+                                .device_preset
+                                .map(|p| format!(" · pedal en {:03}", p as usize + 1))
+                                .unwrap_or_default();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} presets{slot}", self.bank.len()))
+                                        .size(11.0)
+                                        .color(theme::MUTED),
+                                )
+                                .truncate(),
                             );
                         }
-                        ui.label(
-                            RichText::new("protocolo SysEx M-EFCS")
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
                     });
                 });
             });
@@ -497,6 +541,10 @@ impl LefcsApp {
                     .inner_margin(Margin::symmetric(18, 14)),
             )
             .show(ui, |ui| {
+                if !self.connected() {
+                    self.entry_panel(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -510,6 +558,135 @@ impl LefcsApp {
             });
     }
 
+    /// The connect screen, modelled after M-EFCS: glowing background,
+    /// "Scanning devices…" and one rounded card per MIDI device with its
+    /// firmware version and a chevron.
+    fn entry_panel(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        paint_glow(
+            ui.painter(),
+            egui::pos2(rect.right() - 90.0, rect.top() + 20.0),
+            560.0,
+            theme::ORANGE,
+            3,
+        );
+        paint_glow(
+            ui.painter(),
+            egui::pos2(rect.left() + 80.0, rect.bottom() + 40.0),
+            420.0,
+            theme::ORANGE,
+            2,
+        );
+
+        let mut connect_now = false;
+        let mut rescan = false;
+
+        ui.add_space((rect.height() * 0.09).clamp(16.0, 60.0));
+        ui.vertical_centered(|ui| {
+            draw_spinner(ui);
+            ui.add_space(10.0);
+            ui.label(RichText::new("Conectá tu MK-300").size(27.0).strong());
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Conectalo por USB y encendelo. Si la app M-EFCS está abierta, cerrala para liberar el puerto MIDI.",
+                )
+                .size(12.5)
+                .color(theme::MUTED),
+            );
+            ui.add_space(20.0);
+
+            let width = 540.0_f32.min((ui.available_width() - 48.0).max(320.0));
+            if !self.has_mk300() {
+                ui.label(
+                    RichText::new(if self.devices.is_empty() {
+                        "No hay puertos MIDI. Conectá el pedal por USB."
+                    } else {
+                        "No se encontró un MK-300. Revisá el cable y que la app M-EFCS esté cerrada."
+                    })
+                    .size(12.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(12.0);
+            }
+
+            let devices = self.devices.clone();
+            for (i, dev) in devices.iter().enumerate() {
+                let compatible = device_is_mk300(&dev.name);
+                if !compatible {
+                    continue;
+                }
+                let version = self.versions.get(i).copied().flatten();
+                let sense = if compatible {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let (card, resp) =
+                    ui.allocate_exact_size(egui::vec2(width, 66.0), sense);
+                draw_device_card(
+                    ui.painter(),
+                    card,
+                    &dev.name,
+                    version,
+                    compatible,
+                    resp.hovered(),
+                );
+                if resp.clicked() && compatible {
+                    self.selected_device = i;
+                    connect_now = true;
+                }
+                ui.add_space(8.0);
+            }
+
+            ui.add_space(10.0);
+            if self.has_mk300() {
+                let button = egui::Button::new(
+                    RichText::new("Conectar")
+                        .size(15.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(20, 12, 4)),
+                )
+                .fill(theme::ORANGE)
+                .corner_radius(10)
+                .min_size(egui::vec2(230.0, 42.0));
+                if ui.add(button).clicked() {
+                    connect_now = true;
+                }
+            } else {
+                ui.label(
+                    RichText::new("Buscando el MK-300…")
+                        .size(12.5)
+                        .color(theme::MUTED),
+                );
+                if ui.button("Volver a buscar").clicked() {
+                    rescan = true;
+                }
+            }
+
+            ui.add_space(20.0);
+            ui.label(
+                RichText::new(
+                    "Los 160 presets se leen del pedal al conectar. L-EFCS no guarda nada hasta que pulses Guardar.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
+
+            if let Some(err) = &self.error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(err).size(11.5).color(theme::RED));
+            }
+        });
+
+        if rescan {
+            self.refresh_devices();
+        }
+        if connect_now {
+            self.connect();
+        }
+    }
+
     fn preset_header(&mut self, ui: &mut egui::Ui) {
         let slot_color = theme::block_color(self.active_block);
         Frame::new()
@@ -518,7 +695,7 @@ impl LefcsApp {
             .stroke(Stroke::new(1.0, theme::BORDER))
             .inner_margin(Margin::symmetric(18, 14))
             .show(ui, |ui| {
-                let name_w = (ui.available_width() - 400.0).clamp(130.0, 380.0);
+                let name_w = (ui.available_width() - 100.0).clamp(120.0, 420.0);
                 ui.horizontal(|ui| {
                     let (badge, _) =
                         ui.allocate_exact_size(egui::vec2(64.0, 42.0), egui::Sense::hover());
@@ -551,20 +728,23 @@ impl LefcsApp {
                             self.current.set_name(&name);
                         }
                     });
+                });
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Guardar").clicked() {
-                            self.save_to_slot();
-                        }
-                        ui.add(
-                            egui::DragValue::new(&mut self.save_slot)
-                                .range(1..=160)
-                                .prefix("slot "),
-                        );
-                        if ui.button("Leer pedal").clicked() {
-                            self.reread_edit_buffer();
-                        }
-                    });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Leer pedal").clicked() {
+                        self.reread_edit_buffer();
+                    }
+                    ui.label(RichText::new("Guardar en").size(11.5).color(theme::MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut self.save_slot)
+                            .range(1..=160)
+                            .prefix("slot "),
+                    );
+                    if ui.button("Guardar").clicked() {
+                        self.save_to_slot();
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -574,7 +754,7 @@ impl LefcsApp {
                     .corner_radius(12)
                     .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             knob_line(ui, "VOL", self.current.volume(), theme::GREEN, |v| {
                                 self.current.set_volume(v);
                                 if let Some(link) = self.link.as_mut() {
@@ -1006,10 +1186,23 @@ impl eframe::App for LefcsApp {
         }
         if self.connected() {
             ui.ctx().request_repaint_after(Duration::from_secs(2));
+        } else {
+            // Poll for the pedal appearing, like M-EFCS' "Scanning devices…".
+            if self
+                .last_scan
+                .map(|t| t.elapsed() > Duration::from_millis(1500))
+                .unwrap_or(true)
+            {
+                self.last_scan = Some(Instant::now());
+                self.refresh_devices();
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(600));
         }
 
         self.top_bar(ui);
-        self.side_panel(ui);
+        if self.connected() {
+            self.side_panel(ui);
+        }
         self.status_bar(ui);
         self.central(ui);
     }
@@ -1029,6 +1222,171 @@ fn knob_line(ui: &mut egui::Ui, label: &str, value: i16, color: Color32, mut set
         .changed()
     {
         set(v as i16);
+    }
+}
+
+fn device_is_mk300(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("mk300")
+        || n.contains("mk-300")
+        || n.contains("m-vave")
+        || n.contains("usb composite")
+}
+
+/// "Midi Through:Midi Through Port-0 14:0" -> "Midi Through Port-0"
+fn short_name(name: &str) -> String {
+    let s = name.split_once(':').map(|(_, b)| b).unwrap_or(name).trim();
+    let mut parts: Vec<&str> = s.split_whitespace().collect();
+    let last_is_address = parts
+        .last()
+        .map(|t| t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':'))
+        .unwrap_or(false);
+    if last_is_address {
+        parts.pop();
+    }
+    parts.join(" ")
+}
+
+fn probe_version(dev: &DeviceInfo) -> Option<u8> {
+    let mut link = MidiLink::open(dev).ok()?;
+    let payload = link.status().ok()?;
+    payload.last().copied()
+}
+
+/// Soft radial glow built from stacked translucent circles.
+fn paint_glow(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    color: Color32,
+    strength: u8,
+) {
+    for i in 0..46 {
+        let t = i as f32 / 46.0;
+        let r = radius * (1.0 - t * 0.72);
+        let a = (strength as f32 * (1.0 - t).powi(3)) as u8;
+        if a > 0 {
+            painter.circle_filled(center, r, alpha(color, a));
+        }
+    }
+}
+
+fn draw_spinner(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+    let t = ui.input(|i| i.time) as f32;
+    let start = t * 2.6;
+    let center = rect.center();
+    let pts: Vec<egui::Pos2> = (0..=26)
+        .map(|i| {
+            let a = start + (i as f32 / 26.0) * 2.3;
+            center + egui::vec2(a.cos(), a.sin()) * 11.0
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(3.0, theme::ORANGE)));
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+}
+
+fn draw_device_card(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    name: &str,
+    version: Option<u8>,
+    compatible: bool,
+    hovered: bool,
+) {
+    use egui::{Align2, StrokeKind};
+
+    let active = compatible && hovered;
+    let fill = if active { theme::CARD_HI } else { theme::CARD };
+    let stroke = if active {
+        Stroke::new(1.2, alpha(theme::ORANGE, 170))
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    painter.rect(rect, 12, fill, stroke, StrokeKind::Inside);
+
+    // Device icon chip.
+    let accent = if compatible {
+        theme::GREEN
+    } else {
+        theme::MUTED
+    };
+    let chip = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 40.0, rect.center().y),
+        egui::vec2(44.0, 44.0),
+    );
+    painter.rect_filled(chip, 10, alpha(accent, if compatible { 38 } else { 18 }));
+    painter.rect_stroke(
+        chip,
+        10,
+        Stroke::new(1.0, alpha(accent, if compatible { 120 } else { 40 })),
+        StrokeKind::Inside,
+    );
+    // Little stompbox glyph.
+    let body = egui::Rect::from_center_size(chip.center(), egui::vec2(18.0, 24.0));
+    painter.rect_stroke(body, 3, Stroke::new(1.4, accent), StrokeKind::Inside);
+    painter.circle_filled(
+        egui::pos2(body.center().x - 4.0, body.top() + 8.0),
+        2.2,
+        accent,
+    );
+    painter.circle_filled(
+        egui::pos2(body.center().x + 4.0, body.top() + 8.0),
+        2.2,
+        accent,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(body.center().x - 4.0, body.bottom() - 4.0),
+            egui::pos2(body.center().x + 4.0, body.bottom() - 4.0),
+        ],
+        Stroke::new(1.2, accent),
+    );
+
+    let title = if compatible {
+        "MK-300".to_string()
+    } else {
+        short_name(name)
+    };
+    painter.text(
+        egui::pos2(rect.left() + 76.0, rect.center().y - 10.0),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(15.5),
+        if compatible {
+            theme::TEXT
+        } else {
+            theme::MUTED
+        },
+    );
+    let sub = if compatible {
+        version
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "Identificando…".into())
+    } else {
+        "No compatible".into()
+    };
+    painter.text(
+        egui::pos2(rect.left() + 76.0, rect.center().y + 12.0),
+        Align2::LEFT_CENTER,
+        sub,
+        FontId::proportional(11.5),
+        if compatible {
+            theme::GREEN
+        } else {
+            theme::MUTED
+        },
+    );
+
+    if compatible {
+        painter.text(
+            egui::pos2(rect.right() - 24.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "›",
+            FontId::proportional(24.0),
+            alpha(theme::ORANGE, 210),
+        );
     }
 }
 

@@ -15,6 +15,7 @@ pub const BLUE: Color32 = Color32::from_rgb(59, 130, 246);
 pub const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 pub const RED: Color32 = Color32::from_rgb(239, 68, 68);
 pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+#[allow(dead_code)]
 pub const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 pub const VIOLET: Color32 = Color32::from_rgb(139, 92, 246);
 pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11);

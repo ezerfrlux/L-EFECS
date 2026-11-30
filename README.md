@@ -10,7 +10,10 @@ Es un reemplazo libre de la app Windows **M-EFCS** (Flutter), enfocado en el MK-
 Funcional (MVP):
 
 - Conexión al MK-300 por USB-MIDI (ALSA sequencer vía `midir`).
-- Lista de los 160 presets de fábrica y carga de presets del pedal.
+- Pantalla de entrada como la de M-EFCS: detecta el MK-300, muestra su firmware
+  (`v76`) y un botón **Conectar**; si no hay pedal, lo busca cada 1,5 s.
+- Sin pedal no hay presets: la lista de 160 slots se llena desde el banco real
+  del MK-300 al conectar (lectura, sin escribir flash).
 - Lectura/edición del *edit buffer*: nombre, volumen, BPM, pan.
 - Cadena de 11 bloques (WAH · FX · GATE · DS · AMP · CAB · EQ · MOD · DLY · REV · VOL)
   dibujada como pedales, amplificador y caja; arrastrá un pedal para reordenar la señal.
@@ -19,7 +22,6 @@ Funcional (MVP):
 - Guardado en cualquier slot (write bank + COMMIT + verificación de lectura).
 - Respaldo de los 160 presets en un clic (solo lectura) a
   `~/.local/share/l-efcs/backups`, con manifiesto JSON de nombres.
-- Modo offline: navegación y edición sobre el banco de fábrica sin pedal conectado.
 - Interfaz oscura estilo *tone3000*: cadena dibujada como pedales, amplificador y
   caja reales, cables entre etapas, perillas arrastrables y un bloque por color.
 

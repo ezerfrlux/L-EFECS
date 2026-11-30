@@ -26,6 +26,27 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--load") {
+        let slot: usize = match args.get(pos + 1).and_then(|a| a.parse().ok()) {
+            Some(slot) => slot,
+            None => {
+                eprintln!("uso: l-efcs --load <slot 0-159>");
+                return Ok(());
+            }
+        };
+        if let Err(e) = run_load(slot) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--status") {
+        if let Err(e) = run_status() {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--probe") {
         if let Err(e) = run_probe() {
             eprintln!("error: {e:#}");
@@ -169,6 +190,30 @@ fn run_probe() -> anyhow::Result<()> {
         anyhow::bail!("no se pudo restaurar la perilla 0");
     }
     println!("OK: las escrituras al buffer se aplican y se restauraron");
+    Ok(())
+}
+
+fn run_status() -> anyhow::Result<()> {
+    let dev = midi::find_device()?;
+    let mut link = midi::MidiLink::open(&dev)?;
+    let payload = link.status()?;
+    println!("{}: {} bytes", dev.name, payload.len());
+    for (i, chunk) in payload.chunks(16).enumerate() {
+        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+        let dec: Vec<String> = chunk.iter().map(|b| format!("{b:3}")).collect();
+        println!("{:04x}  {:<48} {}", i * 16, hex.join(" "), dec.join(" "));
+    }
+    Ok(())
+}
+
+fn run_load(slot: usize) -> anyhow::Result<()> {
+    let dev = midi::find_device()?;
+    let mut link = midi::MidiLink::open(&dev)?;
+    let before = link.status()?.first().copied();
+    link.load_preset(slot)?;
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let after = link.status()?.first().copied();
+    println!("pedido: slot {slot} (0-based) · status antes {before:?} · después {after:?}");
     Ok(())
 }
 

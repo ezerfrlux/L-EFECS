@@ -13,6 +13,7 @@ pub const MANUFACTURER: [u8; 2] = [0x00, 0x32];
 
 pub const CLS_WRITE: u8 = 0x09;
 pub const CLS_READ: u8 = 0x0D;
+#[allow(dead_code)]
 pub const CLS_ACK: u8 = 0x01;
 
 pub const CMD_READ: u32 = 0x41;

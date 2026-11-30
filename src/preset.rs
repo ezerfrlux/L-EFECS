@@ -18,6 +18,7 @@ pub const SLOTS: usize = 160;
 pub const BLOCKS: [&str; 11] = [
     "WAH", "FX", "GATE", "DS", "AMP", "CAB", "EQ", "MOD", "DLY", "REV", "VOL",
 ];
+#[allow(dead_code)]
 pub const BLOCK_IDS: [u8; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 pub const KNOBS_PER_BLOCK: usize = 12;
 
@@ -149,6 +150,7 @@ impl Preset {
     pub fn set_knob(&mut self, block: usize, knob: usize, v: i16) {
         write_i16(&mut self.raw, knob_offset(block, knob), v);
     }
+    #[allow(dead_code)]
     pub fn knobs(&self, block: usize) -> [i16; KNOBS_PER_BLOCK] {
         let mut out = [0i16; KNOBS_PER_BLOCK];
         for (k, slot) in out.iter_mut().enumerate() {

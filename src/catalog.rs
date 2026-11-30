@@ -14,6 +14,7 @@ pub struct Catalog {
 #[derive(Debug, Deserialize)]
 pub struct Block {
     pub id: usize,
+    #[allow(dead_code)]
     pub name: String,
     #[serde(default)]
     pub models: Vec<Model>,
