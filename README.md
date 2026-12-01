@@ -16,7 +16,7 @@ Funcional (MVP):
   del MK-300 al conectar (lectura, sin escribir flash).
 - Lectura/edición del *edit buffer*: nombre, volumen, BPM, pan. El nombre se
   envía al pedal mientras escribís (con un pequeño retardo), igual que M-EFCS;
-  **Guardar** lo fija en el slot.
+  admite espacios (p. ej. «Eres Fiel») y **Guardar** lo fija en el slot.
 - Cadena de 11 bloques (WAH · FX · GATE · DS · AMP · CAB · EQ · MOD · DLY · REV · VOL)
   dibujada como pedales, amplificador y caja; arrastrá un pedal para reordenar la señal.
 - Catálogo de 359 modelos con nombres de perillas y defaults.

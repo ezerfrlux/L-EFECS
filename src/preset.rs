@@ -81,9 +81,10 @@ impl Preset {
     pub fn name(&self) -> String {
         let bytes = &self.raw[OFF_NAME..OFF_NAME + 20];
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..end])
-            .trim_end()
-            .to_string()
+        // The pedal NUL-pads names, so stop at the first NUL but keep spaces
+        // intact: names like "Eres Fiel" are valid and trailing spaces must
+        // survive while the name is being typed in the editor.
+        String::from_utf8_lossy(&bytes[..end]).to_string()
     }
 
     pub fn set_name(&mut self, name: &str) {
@@ -204,5 +205,27 @@ mod tests {
         assert_eq!(p.model(4), 0x35);
         assert_eq!(p.knob(0, 0), -60);
         assert!(!p.enabled(3));
+    }
+
+    #[test]
+    fn names_keep_inner_and_trailing_spaces() {
+        let mut p = Preset::empty();
+        p.set_name("Eres Fiel");
+        assert_eq!(p.name(), "Eres Fiel");
+
+        // The inline editor rebuilds its text from the preset on every frame.
+        // Emulate typing char by char: the space must survive the round trip,
+        // otherwise it is dropped before the next word can be typed.
+        let mut typed = Preset::empty();
+        for ch in "Eres Fiel".chars() {
+            let mut text = typed.name();
+            text.push(ch);
+            typed.set_name(&text);
+        }
+        assert_eq!(typed.name(), "Eres Fiel");
+
+        // A trailing space while typing is valid too.
+        typed.set_name("Eres ");
+        assert_eq!(typed.name(), "Eres ");
     }
 }
