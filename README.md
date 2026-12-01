@@ -99,3 +99,4 @@ checksum, `pack7`/`unpack7`, `COMMIT`, save de 532 bytes).
 - Banco de presets de fábrica: extraído del paquete M-EFCS distribuido por M-VAVE.
 - M-VAVE, MK-300 y M-EFCS son marcas de sus respectivos dueños. Este proyecto no
   está afiliado ni respaldado por M-VAVE.
+- Aaron Salinas.

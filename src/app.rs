@@ -216,24 +216,54 @@ impl LefcsApp {
             return;
         }
 
-        // The buffer is refilled asynchronously after the footswitch, so give
-        // the pedal a moment before reading it.
-        std::thread::sleep(Duration::from_millis(250));
-        match link.read_preset() {
-            Ok(p) => {
-                self.current_slot = slot;
+        // The status byte changes as soon as the footswitch is pressed, but
+        // the pedal refills its edit buffer asynchronously. Reading that
+        // buffer too early returns the previous preset, which left the slot
+        // number updated with the old name. The stored image in the flash
+        // bank is stable, so use it as the source of truth and only prefer the
+        // edit buffer once its name matches the stored preset.
+        let stored = link.read_slot(slot).ok();
+        std::thread::sleep(Duration::from_millis(150));
+        let buffer = link.read_preset().ok();
+
+        let (chosen, bank_image) = match (stored, buffer) {
+            (Some(stored), Some(buffer)) => {
+                if stored.name().trim() == buffer.name().trim() {
+                    (Some(buffer), Some(stored))
+                } else {
+                    (Some(stored.clone()), Some(stored))
+                }
+            }
+            (Some(stored), None) => (Some(stored.clone()), Some(stored)),
+            (None, Some(buffer)) => (Some(buffer), None),
+            (None, None) => (self.bank.get(slot).cloned(), None),
+        };
+
+        // Refresh the cached list entry with what is actually stored, so the
+        // sidebar and the header can never disagree.
+        if let Some(image) = bank_image {
+            if let Some(entry) = self.bank.get_mut(slot) {
+                *entry = image;
+            }
+        }
+
+        self.current_slot = slot;
+        // A drag in progress refers to the old preset's chain.
+        self.drag_from = None;
+        self.drag_to = None;
+        match chosen {
+            Some(p) => {
                 let name = p.name();
                 self.current = p;
-                // A drag in progress refers to the old preset's chain.
-                self.drag_from = None;
-                self.drag_to = None;
                 self.status = format!("Preset {:03} · {name} · seguido desde el pedal", slot + 1);
                 self.error = None;
             }
-            Err(e) => {
-                self.current_slot = slot;
+            None => {
+                // Leave the slot marked as unknown so the next poll retries
+                // instead of keeping the previous name on screen.
+                self.device_preset = None;
                 self.error = Some(format!(
-                    "El pedal cambió al slot {:03} pero no pude leerlo: {e}",
+                    "El pedal cambió al slot {:03} pero no pude leerlo",
                     slot + 1
                 ));
             }
