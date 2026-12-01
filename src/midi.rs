@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 use crate::preset::{self, Preset};
 use crate::protocol::{self, Frame};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameWrite {
+    /// Accepted as 20 single-byte writes (what M-EFCS sends).
+    Bytes,
+    /// Accepted only as the full 448-byte edit image.
+    Image,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub name: String,
@@ -253,9 +261,26 @@ impl MidiLink {
     }
 
     pub fn load_preset(&mut self, slot: usize) -> Result<()> {
-        self.send(&protocol::load_preset(slot as u32))?;
-        std::thread::sleep(Duration::from_millis(120));
-        Ok(())
+        // The pedal refills its edit buffer asynchronously (and right after a
+        // flash write the ack can lag), so retry until the status block
+        // reports the slot as current, like M-EFCS does.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let _ = self.send(&protocol::load_preset(slot as u32));
+            std::thread::sleep(Duration::from_millis(150));
+            for _ in 0..5 {
+                if let Ok(payload) = self.status() {
+                    if payload.first().copied().map(|b| b as usize) == Some(slot) {
+                        std::thread::sleep(Duration::from_millis(200));
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if Instant::now() >= deadline {
+                bail!("the pedal did not switch to slot {}", slot + 1);
+            }
+        }
     }
 
     pub fn set_knob(&mut self, block: usize, knob: usize, value: i16) -> Result<()> {
@@ -273,6 +298,55 @@ impl MidiLink {
     pub fn set_enabled(&mut self, block: usize, on: bool) -> Result<()> {
         let off = preset::enabled_offset(block) as u32;
         self.write_frame(&protocol::write_u8(off, on as u8, protocol::SPACE_PRESET))
+    }
+
+    /// Rename the preset in the volatile edit buffer.
+    ///
+    /// M-EFCS writes the 20 name bytes one by one (`write_u8`), which firmware
+    /// 76 still accepts for this field, unlike the chain order. If a byte-wise
+    /// write does not read back, fall back to the whole 448-byte edit image
+    /// (the path L-EFCS already uses for chain reordering).
+    pub fn set_name(&mut self, name: &str) -> Result<NameWrite> {
+        let mut buf = [0u8; 20];
+        for (dst, src) in buf.iter_mut().zip(name.as_bytes().iter().take(19)) {
+            *dst = *src;
+        }
+
+        // Byte-wise writes, exactly like the M-EFCS rename command.
+        let mut ok = true;
+        for (i, &b) in buf.iter().enumerate() {
+            if self
+                .write_frame(&protocol::write_u8(
+                    (preset::OFF_NAME + i) as u32,
+                    b,
+                    protocol::SPACE_PRESET,
+                ))
+                .is_err()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok(readback) = self.read_preset() {
+                if readback.raw[preset::OFF_NAME..preset::OFF_NAME + 20] == buf {
+                    return Ok(NameWrite::Bytes);
+                }
+            }
+        }
+
+        // Fallback: rewrite the whole edit-buffer image (known to work on fw76).
+        let mut image = self.read_preset()?;
+        image.raw[preset::OFF_NAME..preset::OFF_NAME + 20].copy_from_slice(&buf);
+        self.write_edit_image_slow(&image.raw)?;
+        std::thread::sleep(Duration::from_millis(120));
+        let readback = self.read_preset()?;
+        if readback.raw[preset::OFF_NAME..preset::OFF_NAME + 20] == buf {
+            Ok(NameWrite::Image)
+        } else {
+            bail!("the pedal ignored the name write")
+        }
     }
 
     pub fn set_volume(&mut self, v: i16) -> Result<()> {
@@ -357,6 +431,9 @@ impl MidiLink {
             std::thread::sleep(Duration::from_millis(400));
             if let Ok(readback) = self.read_slot(slot) {
                 if readback.raw == image.raw {
+                    // Like M-EFCS, leave the pedal on the slot it just saved
+                    // so its edit buffer and display refer to the new image.
+                    self.load_preset(slot)?;
                     return Ok(());
                 }
             }

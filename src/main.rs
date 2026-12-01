@@ -40,6 +40,20 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--rename") {
+        let name = match args.get(pos + 1) {
+            Some(name) => name.clone(),
+            None => {
+                eprintln!("uso: l-efcs --rename <nombre>");
+                return Ok(());
+            }
+        };
+        if let Err(e) = run_rename(&name) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--status") {
         if let Err(e) = run_status() {
             eprintln!("error: {e:#}");
@@ -64,7 +78,7 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "L-EFCS — editor nativo para M-VAVE MK-300\n\n\
-             Uso:\n  l-efcs                  abre la interfaz\n  l-efcs --check          diagnóstico sin GUI\n  l-efcs --backup [dir]   respaldo (solo lectura) del banco de 160 presets\n  l-efcs --chain [--test] lee (y prueba de ida y vuelta) el orden del buffer\n  l-efcs --help           esta ayuda"
+             Uso:\n  l-efcs                  abre la interfaz\n  l-efcs --check          diagnóstico sin GUI\n  l-efcs --rename <nom>   renombra el preset actual en el buffer del pedal\n  l-efcs --backup [dir]   respaldo (solo lectura) del banco de 160 presets\n  l-efcs --chain [--test] lee (y prueba de ida y vuelta) el orden del buffer\n  l-efcs --help           esta ayuda"
         );
         return Ok(());
     }
@@ -190,6 +204,18 @@ fn run_probe() -> anyhow::Result<()> {
         anyhow::bail!("no se pudo restaurar la perilla 0");
     }
     println!("OK: las escrituras al buffer se aplican y se restauraron");
+    Ok(())
+}
+
+/// Rename the edit buffer (volatile) and verify the pedal reads it back.
+fn run_rename(name: &str) -> anyhow::Result<()> {
+    let dev = midi::find_device()?;
+    let mut link = midi::MidiLink::open(&dev)?;
+    let before = link.read_preset()?.name();
+    println!("nombre actual: {before:?}");
+    let how = link.set_name(name)?;
+    let after = link.read_preset()?.name();
+    println!("nombre nuevo:  {after:?} ({how:?})");
     Ok(())
 }
 

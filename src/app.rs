@@ -36,6 +36,10 @@ pub struct LefcsApp {
     /// Index in the chain that is being dragged, and the insertion slot.
     drag_from: Option<usize>,
     drag_to: Option<usize>,
+
+    /// Pending inline rename: when it was typed and which slot it belongs to.
+    /// Writes are debounced so a burst of keystrokes only sends the last name.
+    name_pending: Option<(Instant, usize)>,
 }
 
 impl LefcsApp {
@@ -62,6 +66,7 @@ impl LefcsApp {
             versions: Vec::new(),
             drag_from: None,
             drag_to: None,
+            name_pending: None,
         };
         app.refresh_devices();
         // Convenience for development/demos: connect right away.
@@ -152,6 +157,7 @@ impl LefcsApp {
         self.link = Some(link);
         self.last_poll = Some(Instant::now());
         self.current_slot = slot.min(preset::SLOTS.saturating_sub(1));
+        self.save_slot = self.current_slot + 1;
         self.device_preset = Some(self.current_slot as u8);
         self.status = match version {
             Some(v) => format!("Conectado a {} · v{v}", dev.name),
@@ -172,6 +178,7 @@ impl LefcsApp {
         self.firmware = None;
         self.drag_from = None;
         self.drag_to = None;
+        self.name_pending = None;
         self.status = "Desconectado".into();
     }
 
@@ -248,9 +255,12 @@ impl LefcsApp {
         }
 
         self.current_slot = slot;
-        // A drag in progress refers to the old preset's chain.
+        self.save_slot = slot + 1;
+        // A drag in progress refers to the old preset's chain, and a pending
+        // rename belongs to the old preset too.
         self.drag_from = None;
         self.drag_to = None;
+        self.name_pending = None;
         match chosen {
             Some(p) => {
                 let name = p.name();
@@ -271,7 +281,9 @@ impl LefcsApp {
     }
 
     fn load_slot(&mut self, slot: usize) {
+        self.name_pending = None;
         self.current_slot = slot;
+        self.save_slot = slot + 1;
         if let Some(link) = self.link.as_mut() {
             if let Err(e) = link.load_preset(slot) {
                 self.error = Some(format!("Load falló: {e}"));
@@ -291,6 +303,7 @@ impl LefcsApp {
     }
 
     fn reread_edit_buffer(&mut self) {
+        self.name_pending = None;
         let Some(link) = self.link.as_mut() else {
             self.error = Some("Conectá el pedal para leer el buffer".into());
             return;
@@ -301,6 +314,54 @@ impl LefcsApp {
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("Lectura falló: {e}")),
+        }
+    }
+
+    /// Write the inline rename to the pedal's edit buffer. Called on a short
+    /// debounce while typing, and immediately on Enter/lost focus. Returns
+    /// false when a pending name could not be written.
+    fn flush_pending_name(&mut self, force: bool) -> bool {
+        let Some((at, slot)) = self.name_pending else {
+            return true;
+        };
+        if !force && at.elapsed() < Duration::from_millis(450) {
+            return true;
+        }
+        self.name_pending = None;
+
+        // A preset change invalidates the pending text.
+        if slot != self.current_slot {
+            return true;
+        }
+        let name = self.current.name();
+        let Some(link) = self.link.as_mut() else {
+            return true;
+        };
+        // Make sure the pedal is still on the preset this text belongs to; a
+        // footswitch change between polls must not rename the new preset.
+        match link.status() {
+            Ok(payload) if payload.first().copied().map(|b| b as usize) == Some(slot) => {}
+            Ok(_) => return true,
+            Err(_) => {
+                // Could not verify; retry on the next frame instead of writing
+                // a name into an unknown preset.
+                self.name_pending = Some((Instant::now(), slot));
+                return true;
+            }
+        }
+        match link.set_name(&name) {
+            Ok(_) => {
+                self.status =
+                    "Nombre actualizado en el buffer del pedal (pulsá Guardar para fijarlo)".into();
+                self.error = None;
+                true
+            }
+            Err(e) => {
+                self.error = Some(format!("No pude escribir el nombre en el pedal: {e}"));
+                // Do not leave the UI showing a name the pedal rejected.
+                self.reread_edit_buffer();
+                false
+            }
         }
     }
 
@@ -348,18 +409,26 @@ impl LefcsApp {
     }
 
     fn save_to_slot(&mut self) {
+        if !self.flush_pending_name(true) {
+            return;
+        }
+        let slot = self.save_slot.saturating_sub(1);
         let Some(link) = self.link.as_mut() else {
             self.error = Some("Conectá el pedal para guardar".into());
             return;
         };
-        self.status = format!("Guardando en slot {}…", self.save_slot);
-        match link.save_preset(self.save_slot.saturating_sub(1), &self.current) {
+        self.status = format!("Guardando en slot {}…", slot + 1);
+        match link.save_preset(slot, &self.current) {
             Ok(()) => {
-                self.status = format!("Guardado en slot {}", self.save_slot);
+                self.status = format!("Guardado en slot {}", slot + 1);
                 self.error = None;
-                if let Some(p) = self.bank.get_mut(self.save_slot - 1) {
+                if let Some(p) = self.bank.get_mut(slot) {
                     *p = self.current.clone();
                 }
+                // save_preset leaves the pedal on the saved slot.
+                self.current_slot = slot;
+                self.device_preset = Some(slot as u8);
+                self.save_slot = slot + 1;
             }
             Err(e) => {
                 self.status = "Error al guardar".into();
@@ -799,6 +868,14 @@ impl LefcsApp {
                         );
                         if resp.changed() {
                             self.current.set_name(&name);
+                            if self.connected() {
+                                self.name_pending = Some((Instant::now(), self.current_slot));
+                            }
+                        }
+                        if resp.lost_focus() && self.name_pending.is_some() {
+                            // Make the next frame flush immediately.
+                            self.name_pending =
+                                Some((Instant::now() - Duration::from_secs(1), self.current_slot));
                         }
                     });
                 });
@@ -1257,6 +1334,9 @@ impl eframe::App for LefcsApp {
         {
             self.poll_status();
         }
+        // Apply a pending inline rename once the user pauses typing, after the
+        // status poll had a chance to detect a preset change.
+        self.flush_pending_name(false);
         if self.connected() {
             // Keep polling while another window has focus too, so a footswitch
             // change is reflected within about a second.

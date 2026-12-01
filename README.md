@@ -14,7 +14,9 @@ Funcional (MVP):
   (`v76`) y un botón **Conectar**; si no hay pedal, lo busca cada 1,5 s.
 - Sin pedal no hay presets: la lista de 160 slots se llena desde el banco real
   del MK-300 al conectar (lectura, sin escribir flash).
-- Lectura/edición del *edit buffer*: nombre, volumen, BPM, pan.
+- Lectura/edición del *edit buffer*: nombre, volumen, BPM, pan. El nombre se
+  envía al pedal mientras escribís (con un pequeño retardo), igual que M-EFCS;
+  **Guardar** lo fija en el slot.
 - Cadena de 11 bloques (WAH · FX · GATE · DS · AMP · CAB · EQ · MOD · DLY · REV · VOL)
   dibujada como pedales, amplificador y caja; arrastrá un pedal para reordenar la señal.
 - Catálogo de 359 modelos con nombres de perillas y defaults.
@@ -49,6 +51,7 @@ comparten el puerto MIDI). En Linux el puerto suele aparecer como
 
 ```sh
 l-efcs --backup            # respaldo de solo lectura de los 160 slots
+l-efcs --rename "MI CRUNCH" # renombra el preset actual en el buffer (sin guardar)
 l-efcs --chain             # muestra el orden de la cadena del buffer
 l-efcs --chain --test      # ida y vuelta reversible del reordenamiento
 l-efcs --probe             # escribe y restaura una perilla (diagnóstico)
@@ -84,6 +87,24 @@ checksum, `pack7`/`unpack7`, `COMMIT`, save de 532 bytes).
   comparando después los 160 presets del flash contra el respaldo: idénticos.
 - Las escrituras de perillas, modelo y on/off sí se aplican por separado y se
   comprueban con un ACK; ninguna escritura se da por buena sin ACK.
+- El **nombre** se escribe en el *edit buffer* con 20 `write_u8` consecutivos en
+  `0x00` (lo mismo que hace M-EFCS al renombrar). Verificado en firmware 76 con
+  ida y vuelta: el pedal acepta cada byte y el nombre releído coincide. Si una
+  escritura byte a byte no releyera, L-EFCS cae al volcado de la imagen completa
+  de 448 bytes. El nombre solo pasa a flash al pulsar **Guardar**, igual que en
+  M-EFCS (`rename` y `save` son pasos separados).
+- Al analizar `data/app.so` de M-EFCS (Dart AOT, snapshot `legacy-split`) se ven
+  los símbolos `RenamePresetDialog`, `_applyRename`, `renamePreset` y
+  `writeBytes`, y los frames capturados por la referencia coinciden con la
+  escritura byte a byte descrita arriba.
+- El guardado en flash verifica la relectura del slot y después lo **carga** (como
+  M-EFCS), para que el buffer y el índice actual del pedal queden en el slot
+  guardado. Probado con ida y vuelta de un slot (nombre incluido) y restauración
+  del contenido original.
+- El visor del pedal puede seguir mostrando el nombre anterior hasta apagarlo y
+  encenderlo: el firmware relee los nombres de los slots al arrancar (limitación
+  documentada en firmware V73); la app y el banco leído por USB ya muestran el
+  nombre nuevo.
 - El cambio de preset desde la pedalera **no se anuncia**: el pedal solo cambia
   el byte 0 del bloque global/estado (`read 0,86,espacio 2`). M-EFCS tiene
   `_pollStatus`/`_startPolling` y consulta ese bloque una vez por segundo
