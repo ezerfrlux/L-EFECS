@@ -220,6 +220,10 @@ impl LefcsApp {
         let followed = self.device_preset != Some(slot as u8);
         self.device_preset = Some(slot as u8);
         if !followed {
+            // The preset did not change, but the pedal may still have toggled
+            // a block with its own footswitch: that lives in the edit buffer
+            // and never shows up in the status block.
+            self.sync_block_states();
             return;
         }
 
@@ -276,6 +280,28 @@ impl LefcsApp {
                     "El pedal cambió al slot {:03} pero no pude leerlo",
                     slot + 1
                 ));
+            }
+        }
+    }
+
+    /// Mirror block on/off changes made from the pedal itself (footswitches).
+    ///
+    /// Only the 11 state bytes at `0x2B` are read, so this can run on every
+    /// status poll without touching a rename or the model/knob view.
+    fn sync_block_states(&mut self) {
+        let flags = {
+            let Some(link) = self.link.as_mut() else {
+                return;
+            };
+            match link.read_enabled() {
+                Ok(flags) => flags,
+                Err(_) => return,
+            }
+        };
+        for (block, &flag) in flags.iter().enumerate() {
+            let on = flag != 0;
+            if self.current.enabled(block) != on {
+                self.current.set_enabled(block, on);
             }
         }
     }

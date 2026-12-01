@@ -54,6 +54,13 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if args.iter().any(|a| a == "--states") {
+        if let Err(e) = run_states() {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--status") {
         if let Err(e) = run_status() {
             eprintln!("error: {e:#}");
@@ -78,7 +85,7 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "L-EFCS — editor nativo para M-VAVE MK-300\n\n\
-             Uso:\n  l-efcs                  abre la interfaz\n  l-efcs --check          diagnóstico sin GUI\n  l-efcs --rename <nom>   renombra el preset actual en el buffer del pedal\n  l-efcs --backup [dir]   respaldo (solo lectura) del banco de 160 presets\n  l-efcs --chain [--test] lee (y prueba de ida y vuelta) el orden del buffer\n  l-efcs --help           esta ayuda"
+             Uso:\n  l-efcs                  abre la interfaz\n  l-efcs --check          diagnóstico sin GUI\n  l-efcs --states         muestra qué bloques están activos en el buffer\n  l-efcs --rename <nom>   renombra el preset actual en el buffer del pedal\n  l-efcs --backup [dir]   respaldo (solo lectura) del banco de 160 presets\n  l-efcs --chain [--test] lee (y prueba de ida y vuelta) el orden del buffer\n  l-efcs --help           esta ayuda"
         );
         return Ok(());
     }
@@ -216,6 +223,17 @@ fn run_rename(name: &str) -> anyhow::Result<()> {
     let how = link.set_name(name)?;
     let after = link.read_preset()?.name();
     println!("nombre nuevo:  {after:?} ({how:?})");
+    Ok(())
+}
+
+/// Print the edit buffer's block on/off flags.
+fn run_states() -> anyhow::Result<()> {
+    let dev = midi::find_device()?;
+    let mut link = midi::MidiLink::open(&dev)?;
+    let flags = link.read_enabled()?;
+    for (name, flag) in preset::BLOCKS.iter().zip(flags.iter()) {
+        println!("{name:>4}: {}", if *flag != 0 { "ON" } else { "off" });
+    }
     Ok(())
 }
 

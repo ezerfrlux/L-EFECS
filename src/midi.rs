@@ -260,6 +260,32 @@ impl MidiLink {
         Ok(f.payload)
     }
 
+    /// Read the 11 block on/off flags from the edit buffer (`0x2B`..`0x35`).
+    ///
+    /// The pedal changes these itself when a footswitch toggles a block, and
+    /// it does not announce that in the polled status block. M-EFCS therefore
+    /// re-reads them from the edit buffer (the captures show periodic full
+    /// edit-buffer reads whose `0x2B` region changes); L-EFCS reads only the
+    /// 11 state bytes so the chain stays responsive.
+    pub fn read_enabled(&mut self) -> Result<[u8; preset::BLOCKS.len()]> {
+        let frame = protocol::read(
+            preset::OFF_ENABLED as u32,
+            preset::BLOCKS.len() as u32,
+            protocol::SPACE_PRESET,
+        );
+        let f = self.request(&frame, Duration::from_millis(800))?;
+        let mut flags = [0u8; preset::BLOCKS.len()];
+        let n = flags.len();
+        if f.payload.len() < n {
+            bail!(
+                "short enabled reply: {} bytes (expected {n})",
+                f.payload.len()
+            );
+        }
+        flags.copy_from_slice(&f.payload[..n]);
+        Ok(flags)
+    }
+
     pub fn load_preset(&mut self, slot: usize) -> Result<()> {
         // The pedal refills its edit buffer asynchronously (and right after a
         // flash write the ack can lag), so retry until the status block

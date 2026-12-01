@@ -24,6 +24,9 @@ Funcional (MVP):
 - La app **sigue al pedal**: si cambiás de preset con el footswitch, en ~1 s se
   actualizan nombre, cadena y perillas (polling del bloque de estado, byte 0,
   igual que M-EFCS). Los cambios sin guardar se descartan, como en el pedal.
+- El **on/off de los bloques** también se sigue: si activás o desactivás un bloque
+  con el footswitch de la pedalera, L-EFCS relee los 11 bytes de estado
+  (`0x2B`) en cada polling y actualiza la cadena en ~1 s.
 - Guardado en cualquier slot (write bank + COMMIT + verificación de lectura).
 - Respaldo de los 160 presets en un clic (solo lectura) a
   `~/.local/share/l-efcs/backups`, con manifiesto JSON de nombres.
@@ -51,6 +54,7 @@ comparten el puerto MIDI). En Linux el puerto suele aparecer como
 
 ```sh
 l-efcs --backup            # respaldo de solo lectura de los 160 slots
+l-efcs --states            # on/off de los 11 bloques del buffer
 l-efcs --rename "MI CRUNCH" # renombra el preset actual en el buffer (sin guardar)
 l-efcs --chain             # muestra el orden de la cadena del buffer
 l-efcs --chain --test      # ida y vuelta reversible del reordenamiento
@@ -111,6 +115,16 @@ checksum, `pack7`/`unpack7`, `COMMIT`, save de 532 bytes).
   (`mvave listen` hace lo mismo). L-EFCS lo consulta cada 900 ms, y cuando el
   índice cambia relee el *edit buffer* (el pedal lo recarga solo) para refrescar
   toda la interfaz. Es solo lectura: nunca escribe ni hace `COMMIT`.
+- El **on/off de los bloques tampoco viaja en el bloque de estado**: al tocar un
+  footswitch cambian los bytes `0x2B..0x35` del *edit buffer*, pero la consulta
+  `read 0,86,espacio 2` no cambia (verificado con ida y vuelta en firmware 76).
+  En M-EFCS aparecen `synchronizeDeviceManagedEffectStates`, `syncFromDevice`,
+  `_syncEffectState` y `_syncAll`; en las capturas de la referencia se ven
+  lecturas periódicas del *edit buffer* completo (532 bytes) cuyos bytes de
+  estado `0x2B` sí cambian. L-EFCS hace lo mismo pero más barato: en cada polling
+  relee solo esos 11 bytes y actualiza la interfaz. Verificado en vivo con el AMP:
+  al cambiarlo desde fuera de la app el botón pasó de «ACTIVO» a «BYPASS» en ~2 s
+  y volvió al reactivarlo.
 
 ## Créditos y licencia
 
