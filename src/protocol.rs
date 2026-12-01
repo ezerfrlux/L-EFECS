@@ -26,8 +26,14 @@ pub const FLAG_UPLOAD: u32 = 0x40 << 21;
 pub const SPACE_BANK: u32 = 0x0;
 pub const SPACE_PRESET: u32 = 0x1;
 pub const SPACE_STATUS: u32 = 0x2;
+/// On-device model name tables (14-byte NUL-padded entries, read with `FLAG_UPLOAD`).
+pub const SPACE_CAB_NAMES: u32 = 0x8;
+pub const SPACE_AMP_NAMES: u32 = 0x9;
+pub const SPACE_DS_NAMES: u32 = 0xA;
 pub const SPACE_COMMAND: u32 = 0xE;
 pub const SPACE_COMMIT: u32 = 0xF;
+
+pub const MODEL_NAME_STRIDE: usize = 14;
 
 pub const HEADER_LEN: usize = 14;
 
@@ -198,6 +204,10 @@ pub fn is_ack(frame: &[u8]) -> bool {
 
 pub fn read(field: u32, length: u32, space: u32) -> Vec<u8> {
     build(CLS_READ, CMD_READ, field, length, space, &[])
+}
+
+pub fn read_upload(field: u32, length: u32, space: u32) -> Vec<u8> {
+    build(CLS_READ, CMD_READ | FLAG_UPLOAD, field, length, space, &[])
 }
 
 pub fn write_u8(field: u32, value: u8, space: u32) -> Vec<u8> {

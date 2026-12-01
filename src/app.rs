@@ -1,6 +1,7 @@
 //! The L-EFCS egui application.
 
 use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Stroke};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::backup;
@@ -40,6 +41,10 @@ pub struct LefcsApp {
     /// Pending inline rename: when it was typed and which slot it belongs to.
     /// Writes are debounced so a burst of keystrokes only sends the last name.
     name_pending: Option<(Instant, usize)>,
+
+    /// Model name tables read from the connected pedal (block id -> names by index).
+    /// Overrides the static factory catalog so user-imported AMPs/IRs/DS appear.
+    device_models: HashMap<usize, Vec<String>>,
 }
 
 impl LefcsApp {
@@ -67,6 +72,7 @@ impl LefcsApp {
             drag_from: None,
             drag_to: None,
             name_pending: None,
+            device_models: HashMap::new(),
         };
         app.refresh_devices();
         // Convenience for development/demos: connect right away.
@@ -165,13 +171,18 @@ impl LefcsApp {
         };
 
         // Bring the 160 stored presets from the pedal (read-only) so the list
-        // always reflects this exact MK-300.
+        // always reflects this exact MK-300, along with the on-device model
+        // name tables (so user-imported AMPs/IRs/DS show their real names).
+        if let Some(link) = self.link.as_mut() {
+            self.device_models = link.read_device_model_names();
+        }
         self.sync_presets();
     }
 
     fn disconnect(&mut self) {
         self.link = None;
         self.bank.clear();
+        self.device_models.clear();
         self.current = Preset::empty();
         self.current_slot = 0;
         self.device_preset = None;
@@ -184,6 +195,18 @@ impl LefcsApp {
 
     fn connected(&self) -> bool {
         self.link.is_some()
+    }
+
+    fn model_name(&self, catalog: &Catalog, block: usize, index: u8) -> String {
+        if let Some(name) = self
+            .device_models
+            .get(&block)
+            .and_then(|names| names.get(index as usize))
+            .filter(|s| !s.is_empty())
+        {
+            return name.clone();
+        }
+        catalog.model_name(block, index)
     }
 
     fn has_mk300(&self) -> bool {
@@ -1010,7 +1033,7 @@ impl LefcsApp {
                         );
 
                         let enabled = self.current.enabled(block);
-                        let model = catalog.model_name(block, self.current.model(block));
+                        let model = self.model_name(catalog, block, self.current.model(block));
 
                         let cat_model = catalog.model(block, self.current.model(block));
                         let knobs = [0usize, 1, 2].map(|k| {
@@ -1197,7 +1220,7 @@ impl LefcsApp {
         let block = self.active_block.min(preset::BLOCKS.len() - 1);
         let tone = theme::block_color(block);
         let model_index = self.current.model(block);
-        let model_name = catalog.model_name(block, model_index);
+        let model_name = self.model_name(catalog, block, model_index);
         let enabled = self.current.enabled(block);
 
         Frame::new()
@@ -1233,7 +1256,12 @@ impl LefcsApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let models: Vec<(u8, String)> = catalog
                             .block(block)
-                            .map(|b| b.models.iter().map(|m| (m.index, m.name.clone())).collect())
+                            .map(|b| {
+                                b.models
+                                    .iter()
+                                    .map(|m| (m.index, self.model_name(catalog, block, m.index)))
+                                    .collect()
+                            })
                             .unwrap_or_default();
                         let mut chosen = model_index;
                         egui::ComboBox::from_id_salt(format!("model-{block}"))

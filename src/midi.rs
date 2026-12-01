@@ -5,6 +5,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -465,5 +466,53 @@ impl MidiLink {
             }
         }
         bail!("slot {slot} did not read back after save")
+    }
+
+    /// Read a table of `count` 14-byte NUL-padded model names from an upload
+    /// space (`SPACE_CAB_NAMES`, `SPACE_AMP_NAMES`, `SPACE_DS_NAMES`).
+    pub fn read_model_names(&mut self, space: u32, count: usize) -> Result<Vec<String>> {
+        let stride = protocol::MODEL_NAME_STRIDE;
+        let total = count * stride;
+        let mut raw = Vec::with_capacity(total);
+        let mut off = 0usize;
+        while off < total {
+            // 16 entries per chunk (224 bytes) fits comfortably in one SysEx reply.
+            let len = (total - off).min(16 * stride);
+            let frame = protocol::read_upload(off as u32, len as u32, space);
+            let f = self.request(&frame, Duration::from_millis(800))?;
+            if f.payload.len() < len {
+                bail!(
+                    "short model name table reply at 0x{off:x}: {} bytes (expected {len})",
+                    f.payload.len()
+                );
+            }
+            raw.extend_from_slice(&f.payload[..len]);
+            off += len;
+        }
+        Ok(raw
+            .chunks_exact(stride)
+            .map(|chunk| {
+                let end = chunk.iter().position(|&b| b == 0).unwrap_or(stride);
+                String::from_utf8_lossy(&chunk[..end]).into_owned()
+            })
+            .collect())
+    }
+
+    /// Read the on-device model name tables for blocks that support user imports
+    /// (DS, AMP, CAB/IR). Blocks whose table cannot be read are omitted so older
+    /// firmware falls back to the static catalog.
+    pub fn read_device_model_names(&mut self) -> HashMap<usize, Vec<String>> {
+        const TABLES: [(usize, u32, usize); 3] = [
+            (3, protocol::SPACE_DS_NAMES, 40),
+            (4, protocol::SPACE_AMP_NAMES, 120),
+            (5, protocol::SPACE_CAB_NAMES, 100),
+        ];
+        let mut out = HashMap::new();
+        for (block, space, count) in TABLES {
+            if let Ok(names) = self.read_model_names(space, count) {
+                out.insert(block, names);
+            }
+        }
+        out
     }
 }

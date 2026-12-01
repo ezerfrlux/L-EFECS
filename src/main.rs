@@ -68,6 +68,13 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if args.iter().any(|a| a == "--amps") {
+        if let Err(e) = run_amps() {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--probe") {
         if let Err(e) = run_probe() {
             eprintln!("error: {e:#}");
@@ -246,6 +253,21 @@ fn run_status() -> anyhow::Result<()> {
         let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
         let dec: Vec<String> = chunk.iter().map(|b| format!("{b:3}")).collect();
         println!("{:04x}  {:<48} {}", i * 16, hex.join(" "), dec.join(" "));
+    }
+    Ok(())
+}
+
+fn run_amps() -> anyhow::Result<()> {
+    let dev = midi::find_device()?;
+    let mut link = midi::MidiLink::open(&dev)?;
+    let cat = catalog::catalog();
+    let amps = link.read_model_names(protocol::SPACE_AMP_NAMES, 120)?;
+    println!("{}: {} AMPs en la pedalera", dev.name, amps.len());
+    for (i, name) in amps.iter().enumerate() {
+        let factory = cat.model_name(4, i as u8);
+        if *name != factory {
+            println!("  [{:03}] {name}  (fábrica: {factory})", i + 1);
+        }
     }
     Ok(())
 }
