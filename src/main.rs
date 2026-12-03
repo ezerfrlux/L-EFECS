@@ -3,10 +3,13 @@
 mod app;
 mod backup;
 mod catalog;
+mod ir;
 mod midi;
+mod nam;
 mod preset;
 mod protocol;
 mod theme;
+mod upload;
 mod widgets;
 
 fn main() -> eframe::Result<()> {
@@ -82,6 +85,25 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if let Some(pos) = args
+        .iter()
+        .position(|a| a == "--import-nam" || a == "--import-cab")
+    {
+        let kind = if args[pos] == "--import-nam" {
+            upload::Kind::Nam
+        } else {
+            upload::Kind::Cab
+        };
+        let Some(file) = args.get(pos + 1).filter(|a| !a.starts_with('-')) else {
+            eprintln!("uso: l-efcs --import-nam|--import-cab <archivo> --slot N [--name NOMBRE] [--dry-run]");
+            return Ok(());
+        };
+        if let Err(e) = run_import(kind, std::path::Path::new(file), &args) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--chain") {
         if let Err(e) = run_chain(args.iter().any(|a| a == "--test")) {
             eprintln!("error: {e:#}");
@@ -92,7 +114,7 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "L-EFCS — editor nativo para M-VAVE MK-300\n\n\
-             Uso:\n  l-efcs                  abre la interfaz\n  l-efcs --check          diagnóstico sin GUI\n  l-efcs --states         muestra qué bloques están activos en el buffer\n  l-efcs --rename <nom>   renombra el preset actual en el buffer del pedal\n  l-efcs --backup [dir]   respaldo (solo lectura) del banco de 160 presets\n  l-efcs --chain [--test] lee (y prueba de ida y vuelta) el orden del buffer\n  l-efcs --help           esta ayuda"
+             Uso:\n  l-efcs                  abre la interfaz\n  l-efcs --check          diagnóstico sin GUI\n  l-efcs --states         muestra qué bloques están activos en el buffer\n  l-efcs --rename <nom>   renombra el preset actual en el buffer del pedal\n  l-efcs --backup [dir]   respaldo (solo lectura) del banco de 160 presets\n  l-efcs --chain [--test] lee (y prueba de ida y vuelta) el orden del buffer\n  l-efcs --import-nam <f> --slot N [--name X] [--dry-run]  NAM A2 → AMP\n  l-efcs --import-cab <f> --slot N [--name X] [--level L] [--dry-run]  IR → CAB\n  l-efcs --import-nam|--import-cab <f> [--audition-only|--dump-frames]  sin guardar\n  l-efcs --help           esta ayuda"
         );
         return Ok(());
     }
@@ -280,6 +302,130 @@ fn run_load(slot: usize) -> anyhow::Result<()> {
     std::thread::sleep(std::time::Duration::from_millis(400));
     let after = link.status()?.first().copied();
     println!("pedido: slot {slot} (0-based) · status antes {before:?} · después {after:?}");
+    Ok(())
+}
+
+/// Import a NAM A2 capture into an AMP slot, or a WAV IR into a CAB slot.
+///
+/// `--dry-run` builds exactly the blob M-EFCS would send and prints it as hex
+/// without opening the MIDI port. `--audition-only` stages and auditions the
+/// blob without saving it to flash.
+fn run_import(kind: upload::Kind, path: &std::path::Path, args: &[String]) -> anyhow::Result<()> {
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let audition_only = args.iter().any(|a| a == "--audition-only");
+
+    let name = flag("--name").unwrap_or_else(|| nam::name_from_path(path));
+    nam::name_field(&name)?;
+
+    let slot: Option<usize> = if audition_only || (dry_run && flag("--slot").is_none()) {
+        None
+    } else {
+        let raw = flag("--slot").ok_or_else(|| {
+            anyhow::anyhow!("falta --slot (AMP 1..120 · CAB 1..100) o --audition-only")
+        })?;
+        Some(
+            raw.parse()
+                .map_err(|_| anyhow::anyhow!("--slot inválido: {raw}"))?,
+        )
+    };
+    let level: u8 = match flag("--level") {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--level inválido: {raw}"))?,
+        None => 50,
+    };
+    if level > 100 {
+        anyhow::bail!("--level debe estar entre 0 y 100");
+    }
+
+    match kind {
+        upload::Kind::Nam => {
+            let model = nam::NamModel::parse_file(path)?;
+            println!(
+                "NAM A2-Lite · 1871 pesos · {} capas",
+                model.steady_state().len() / 3
+            );
+            if dry_run {
+                let blob = upload::nam_blob(&model, &name)?;
+                println!("blob {} bytes", blob.len());
+                println!("{}", hex_line(&blob));
+                return Ok(());
+            }
+            let frames = upload::nam_frames(&model, &nam::name_from_path(path), &name, slot)?;
+            if args.iter().any(|a| a == "--dump-frames") {
+                return dump_frames(&frames);
+            }
+            let dev = midi::find_device()?;
+            println!("Conectando a {}…", dev.name);
+            let mut link = midi::MidiLink::open(&dev)?;
+            println!("Enviando {} frames (NAM)…", frames.len());
+            upload::send_frames(&mut link, &frames)?;
+            match slot {
+                Some(slot) => {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    upload::verify_name(&mut link, protocol::SPACE_AMP_NAMES, slot, &name)?;
+                    println!("NAM «{name}» guardado en AMP {slot}");
+                }
+                None => println!("NAM auditado (no se guardó)"),
+            }
+        }
+        upload::Kind::Cab => {
+            let wav = ir::Wav::read(path)?;
+            println!(
+                "WAV {} Hz · {} bit · {} canal(es) · {} muestras",
+                wav.rate,
+                wav.bits,
+                wav.channels,
+                wav.samples.len()
+            );
+            if dry_run {
+                let blob = upload::cab_blob(&wav, &name, level)?;
+                println!("blob {} bytes (level {level})", blob.len());
+                println!("{}", hex_line(&blob));
+                return Ok(());
+            }
+            let frames = upload::cab_frames(&wav.samples, wav.rate, &name, slot, level)?;
+            if args.iter().any(|a| a == "--dump-frames") {
+                return dump_frames(&frames);
+            }
+            let dev = midi::find_device()?;
+            println!("Conectando a {}…", dev.name);
+            let mut link = midi::MidiLink::open(&dev)?;
+            println!("Enviando {} frames (CAB)…", frames.len());
+            upload::send_frames(&mut link, &frames)?;
+            match slot {
+                Some(slot) => {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    upload::verify_name(&mut link, protocol::SPACE_CAB_NAMES, slot, &name)?;
+                    println!("IR «{name}» guardado en CAB {slot}");
+                }
+                None => println!("IR auditado (no se guardó)"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hex_line(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// `--dump-frames`: print the exact SysEx frames of an import without touching MIDI.
+fn dump_frames(frames: &[Vec<u8>]) -> anyhow::Result<()> {
+    for frame in frames {
+        println!("{}", hex_line(frame));
+    }
     Ok(())
 }
 

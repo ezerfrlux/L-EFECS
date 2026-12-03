@@ -2,14 +2,150 @@
 
 use eframe::egui::{self, Color32, FontId, Frame, Margin, RichText, Stroke};
 use std::collections::HashMap;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::backup;
 use crate::catalog::{self, Catalog};
+use crate::ir;
 use crate::midi::{self, DeviceInfo, MidiLink};
+use crate::nam;
 use crate::preset::{self, Preset};
+use crate::protocol;
 use crate::theme::{self, alpha};
+use crate::upload;
 use crate::widgets::{self, CardSpec};
+
+/// A pending NAM / IR import, executed on the next frame so the window can
+/// paint the "Importando…" message before the blocking MIDI transfer starts.
+struct ImportJob {
+    kind: upload::Kind,
+    path: std::path::PathBuf,
+    name: String,
+    slot: usize,
+    level: u8,
+}
+
+/// The three tabs of the M-EFCS-style import page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportKind {
+    Ds,
+    Amp,
+    Ir,
+}
+
+impl ImportKind {
+    const ALL: [ImportKind; 3] = [Self::Ds, Self::Amp, Self::Ir];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Ds => "DS",
+            Self::Amp => "AMP",
+            Self::Ir => "IR",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Ds => "Drive / distorsión",
+            Self::Amp => "Capturas NAM A2",
+            Self::Ir => "Cabinets / IR",
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        match self {
+            Self::Ds => theme::AMBER,
+            Self::Amp => theme::block_color(4),
+            Self::Ir => theme::block_color(5),
+        }
+    }
+
+    fn slot_max(self) -> usize {
+        match self {
+            Self::Ds => 40,
+            Self::Amp => upload::AMP_SLOTS,
+            Self::Ir => upload::CAB_SLOTS,
+        }
+    }
+
+    /// The MK-300 only exposes AMP and CAB imports; DS exists in M-EFCS for
+    /// products that run AM4/AM5 models.
+    fn available(self) -> bool {
+        !matches!(self, Self::Ds)
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Ds => "/ruta/modelo.am4data",
+            Self::Amp => "/ruta/captura.nam",
+            Self::Ir => "/ruta/cabinete.wav",
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            Self::Ds => "Modelos DS (.am4data / .am3data / .nam)",
+            Self::Amp => "Captura NAM A2 (SlimmableContainer, submodelo A2-Lite)",
+            Self::Ir => "IR en WAV: PCM 16/24/32 o float 32/64, mono o estéreo",
+        }
+    }
+
+    fn target(self) -> Option<upload::Kind> {
+        match self {
+            Self::Ds => None,
+            Self::Amp => Some(upload::Kind::Nam),
+            Self::Ir => Some(upload::Kind::Cab),
+        }
+    }
+
+    fn from_extension(ext: &str, fallback: Self) -> Self {
+        match ext {
+            "wav" | "wave" | "ir" => Self::Ir,
+            "am4data" | "am3data" => Self::Ds,
+            "nam" if fallback == Self::Ds => Self::Ds,
+            "nam" => Self::Amp,
+            _ => fallback,
+        }
+    }
+
+    fn dialog(self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new().set_title("Elegir archivo para importar");
+        match self {
+            Self::Ds => dialog.add_filter(
+                "Modelo DS (*.am4data, *.am3data, *.nam)",
+                &["am4data", "am3data", "nam"],
+            ),
+            Self::Amp => dialog.add_filter("NAM A2 (*.nam)", &["nam"]),
+            Self::Ir => dialog.add_filter("IR / WAV (*.wav, *.wave)", &["wav", "wave"]),
+        }
+    }
+}
+
+/// Describe a DS file for the (informational) analysis button.
+fn analyze_ds(path: &std::path::Path) -> anyhow::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut msg = match ext.as_str() {
+        "nam" => {
+            let model = nam::NamModel::parse_file(path)?;
+            format!(
+                "NAM A2-Lite válido · 1871 pesos · {} capas. ",
+                model.steady_state().len() / 3
+            )
+        }
+        "am4data" | "am3data" => {
+            format!("Modelo {} · {} KB. ", ext.to_uppercase(), meta.len() / 1024)
+        }
+        _ => format!("Archivo de {} KB. ", meta.len() / 1024),
+    };
+    msg.push_str("El MK-300 no admite importar modelos DS: usa los 40 de fábrica.");
+    Ok(msg)
+}
 
 pub struct LefcsApp {
     devices: Vec<DeviceInfo>,
@@ -45,6 +181,20 @@ pub struct LefcsApp {
     /// Model name tables read from the connected pedal (block id -> names by index).
     /// Overrides the static factory catalog so user-imported AMPs/IRs/DS appear.
     device_models: HashMap<usize, Vec<String>>,
+
+    /// M-EFCS-style import page (DS / AMP / IR).
+    show_import: bool,
+    import_kind: ImportKind,
+    import_path: String,
+    import_name: String,
+    import_slot: usize,
+    import_level: i32,
+    import_preview: Option<Result<String, String>>,
+    import_status: Option<String>,
+    import_error: Option<String>,
+    pending_import: Option<ImportJob>,
+    /// Native file chooser running on a worker thread.
+    picker_rx: Option<mpsc::Receiver<Option<std::path::PathBuf>>>,
 }
 
 impl LefcsApp {
@@ -73,11 +223,26 @@ impl LefcsApp {
             drag_to: None,
             name_pending: None,
             device_models: HashMap::new(),
+            show_import: false,
+            import_kind: ImportKind::Amp,
+            import_path: String::new(),
+            import_name: String::new(),
+            import_slot: 1,
+            import_level: 50,
+            import_preview: None,
+            import_status: None,
+            import_error: None,
+            pending_import: None,
+            picker_rx: None,
         };
         app.refresh_devices();
         // Convenience for development/demos: connect right away.
         if std::env::var_os("L_EFCS_AUTOCONNECT").is_some() && app.has_mk300() {
             app.connect();
+        }
+        // Open the import page directly (layout/demo aid).
+        if std::env::var_os("L_EFCS_IMPORT").is_some() {
+            app.show_import = true;
         }
         app
     }
@@ -578,6 +743,20 @@ impl LefcsApp {
                         if ui.button("Acerca de").clicked() {
                             self.show_about = true;
                         }
+                        if self.connected()
+                            && ui
+                                .button(if self.show_import {
+                                    "Editor"
+                                } else {
+                                    "Importar"
+                                })
+                                .on_hover_text("Página de importación: DS, AMP (NAM A2) e IR (WAV)")
+                                .clicked()
+                        {
+                            self.show_import = !self.show_import;
+                            self.import_error = None;
+                            self.import_status = None;
+                        }
                     });
                 });
             });
@@ -732,6 +911,10 @@ impl LefcsApp {
                     .inner_margin(Margin::symmetric(18, 14)),
             )
             .show(ui, |ui| {
+                if self.show_import {
+                    self.import_page(ui);
+                    return;
+                }
                 if !self.connected() {
                     self.entry_panel(ui);
                     return;
@@ -1351,6 +1534,444 @@ impl LefcsApp {
         }
     }
 
+    // ------------------------------------------------------------- import
+
+    /// Point the import page at `path`, selecting the matching tab.
+    fn set_import_path(&mut self, path: std::path::PathBuf, kind: ImportKind) {
+        self.import_path = path.display().to_string();
+        self.import_kind = kind;
+        self.import_name = nam::name_from_path(&path);
+        self.import_slot = 1;
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_status = None;
+        self.show_import = true;
+    }
+
+    /// A file dropped anywhere on the window becomes the import source.
+    fn accept_dropped(&mut self, path: std::path::PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = ImportKind::from_extension(&ext, self.import_kind);
+        self.set_import_path(path, kind);
+    }
+
+    /// Open the native file chooser on a worker thread so the UI keeps
+    /// painting while the XDG portal dialog is up.
+    fn pick_file(&mut self) {
+        if self.picker_rx.is_some() {
+            return;
+        }
+        let kind = self.import_kind;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(kind.dialog().pick_file());
+        });
+        self.picker_rx = Some(rx);
+    }
+
+    fn poll_picker(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut picked = None;
+        if let Some(rx) = self.picker_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    finished = true;
+                    picked = Some(path);
+                }
+                Ok(None) => finished = true,
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => finished = true,
+            }
+        }
+        if finished {
+            self.picker_rx = None;
+        }
+        if let Some(path) = picked {
+            self.set_import_path(path, self.import_kind);
+        }
+    }
+
+    fn preview_import(&mut self) {
+        let path = std::path::PathBuf::from(self.import_path.trim());
+        self.import_preview = Some(
+            match self.import_kind {
+                ImportKind::Amp => nam::NamModel::parse_file(&path).map(|m| {
+                    format!(
+                        "NAM A2-Lite válido · 1871 pesos · {} capas",
+                        m.steady_state().len() / 3
+                    )
+                }),
+                ImportKind::Ir => ir::Wav::read(&path).map(|w| {
+                    format!(
+                        "WAV {} Hz · {} bit · {} canal(es) · {} muestras",
+                        w.rate,
+                        w.bits,
+                        w.channels,
+                        w.samples.len()
+                    )
+                }),
+                ImportKind::Ds => analyze_ds(&path),
+            }
+            .map_err(|e| format!("{e:#}")),
+        );
+    }
+
+    fn queue_import(&mut self) {
+        self.import_error = None;
+        self.import_status = None;
+        self.import_preview = None;
+
+        let Some(kind) = self.import_kind.target() else {
+            self.import_error =
+                Some("El MK-300 no admite importar modelos DS: usa los 40 de fábrica.".into());
+            return;
+        };
+
+        let name = self.import_name.trim().to_string();
+        if let Err(e) = nam::name_field(&name) {
+            self.import_error = Some(format!("{e:#}"));
+            return;
+        }
+        let path = std::path::PathBuf::from(self.import_path.trim());
+        if !path.is_file() {
+            self.import_error = Some("el archivo no existe".into());
+            return;
+        }
+        let max = self.import_kind.slot_max();
+        if self.import_slot == 0 || self.import_slot > max {
+            self.import_error = Some(format!("el slot debe estar entre 1 y {max}"));
+            return;
+        }
+        if !self.connected() {
+            self.import_error = Some("conectá el pedal primero".into());
+            return;
+        }
+
+        self.pending_import = Some(ImportJob {
+            kind,
+            path,
+            name,
+            slot: self.import_slot,
+            level: self.import_level.clamp(0, 100) as u8,
+        });
+        self.import_status = Some(
+            "Importando… no desconectes el pedal (la ventana puede tardar unos segundos).".into(),
+        );
+    }
+
+    fn run_import_job(&mut self, job: ImportJob) {
+        let result = self.do_import(&job);
+        match result {
+            Ok(msg) => {
+                self.status = msg.clone();
+                self.import_status = Some(msg);
+                self.import_error = None;
+            }
+            Err(e) => {
+                self.status = "Falló la importación".into();
+                self.import_error = Some(format!("{e:#}"));
+                self.import_status = None;
+            }
+        }
+        if let Some(link) = self.link.as_mut() {
+            self.device_models = link.read_device_model_names();
+        }
+    }
+
+    fn do_import(&mut self, job: &ImportJob) -> anyhow::Result<String> {
+        let link = self
+            .link
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("conectá el pedal primero"))?;
+        match job.kind {
+            upload::Kind::Nam => {
+                let model = nam::NamModel::parse_file(&job.path)?;
+                let audition = nam::name_from_path(&job.path);
+                let frames = upload::nam_frames(&model, &audition, &job.name, Some(job.slot))?;
+                upload::send_frames(link, &frames)?;
+                std::thread::sleep(Duration::from_millis(450));
+                upload::verify_name(link, protocol::SPACE_AMP_NAMES, job.slot, &job.name)?;
+                Ok(format!("NAM «{}» importado en AMP {}", job.name, job.slot))
+            }
+            upload::Kind::Cab => {
+                let wav = ir::Wav::read(&job.path)?;
+                let frames = upload::cab_frames(
+                    &wav.samples,
+                    wav.rate,
+                    &job.name,
+                    Some(job.slot),
+                    job.level,
+                )?;
+                upload::send_frames(link, &frames)?;
+                std::thread::sleep(Duration::from_millis(450));
+                upload::verify_name(link, protocol::SPACE_CAB_NAMES, job.slot, &job.name)?;
+                Ok(format!("IR «{}» importado en CAB {}", job.name, job.slot))
+            }
+        }
+    }
+
+    fn import_page(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("← Volver").size(12.5)))
+                        .clicked()
+                    {
+                        self.show_import = false;
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Importar").size(26.0).strong());
+                    ui.label(
+                        RichText::new("DS · AMP · IR")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                });
+                ui.label(
+                    RichText::new(
+                        "Cargá capturas y cabinets al pedal. Arrastrá el archivo a la ventana o usá el selector.",
+                    )
+                    .size(12.5)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(14.0);
+
+                let mut chosen = None;
+                ui.horizontal(|ui| {
+                    for kind in ImportKind::ALL {
+                        if import_tab(ui, kind, self.import_kind == kind) {
+                            chosen = Some(kind);
+                        }
+                    }
+                });
+                if let Some(kind) = chosen {
+                    if kind != self.import_kind {
+                        self.import_kind = kind;
+                        self.import_slot = 1;
+                        self.import_preview = None;
+                        self.import_error = None;
+                        self.import_status = None;
+                    }
+                }
+                ui.add_space(14.0);
+
+                Frame::new()
+                    .fill(theme::CARD)
+                    .corner_radius(16)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.import_form(ui);
+                    });
+                ui.add_space(16.0);
+            });
+    }
+
+    fn import_form(&mut self, ui: &mut egui::Ui) {
+        let kind = self.import_kind;
+        let accent = kind.accent();
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(kind.title())
+                    .size(19.0)
+                    .strong()
+                    .color(accent),
+            );
+            ui.label(RichText::new(kind.help()).size(11.5).color(theme::MUTED));
+        });
+        ui.add_space(10.0);
+
+        if !kind.available() {
+            Frame::new()
+                .fill(alpha(theme::RED, 22))
+                .stroke(Stroke::new(1.0, alpha(theme::RED, 150)))
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("DS no disponible en el MK-300")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::RED),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "M-EFCS solo habilita la importación DS en equipos AM4/AM5. El MK-300 trae 40 modelos DS de fábrica y no expone su subida por USB. Podés analizar el archivo, pero no enviarlo.",
+                        )
+                        .size(11.5)
+                        .color(theme::MUTED),
+                    );
+                });
+            ui.add_space(12.0);
+        }
+
+        // File row -------------------------------------------------------
+        ui.horizontal(|ui| {
+            let picking = self.picker_rx.is_some();
+            let label = if picking {
+                "Abriendo…"
+            } else {
+                "Elegir archivo…"
+            };
+            if ui
+                .add_enabled(
+                    !picking,
+                    egui::Button::new(RichText::new(label).strong())
+                        .fill(alpha(accent, 40))
+                        .stroke(Stroke::new(1.0, accent))
+                        .corner_radius(10)
+                        .min_size(egui::vec2(160.0, 34.0)),
+                )
+                .clicked()
+            {
+                self.pick_file();
+            }
+
+            let file = std::path::Path::new(&self.import_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned());
+            if let Some(file) = file {
+                ui.label(RichText::new(widgets::elide(&file, 46)).size(12.5).strong());
+            } else {
+                ui.label(
+                    RichText::new("o arrastrá el archivo a la ventana")
+                        .size(12.0)
+                        .color(theme::MUTED),
+                );
+            }
+        });
+        ui.add_space(6.0);
+
+        ui.label(
+            RichText::new("Ruta")
+                .size(10.5)
+                .strong()
+                .color(theme::MUTED),
+        );
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.import_path)
+                .desired_width(ui.available_width().min(700.0))
+                .hint_text(kind.hint()),
+        );
+        if resp.changed() {
+            self.import_preview = None;
+        }
+        ui.label(RichText::new(kind.help()).size(10.5).color(theme::MUTED));
+        ui.add_space(10.0);
+
+        // Name / slot / level -------------------------------------------
+        if kind.available() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Nombre").size(11.5).color(theme::MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.import_name)
+                        .char_limit(nam::NAME_LEN - 1)
+                        .desired_width(160.0)
+                        .hint_text("13 caracteres"),
+                );
+                ui.add_space(18.0);
+                ui.label(RichText::new("Slot").size(11.5).color(theme::MUTED));
+                let max = kind.slot_max();
+                ui.add(egui::DragValue::new(&mut self.import_slot).range(1..=max));
+                ui.label(
+                    RichText::new(format!("de {max}"))
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            });
+
+            if kind == ImportKind::Ir {
+                ui.add_space(4.0);
+                ui.add(egui::Slider::new(&mut self.import_level, 0..=100).text("CAB Level"));
+            }
+
+            let target = match kind {
+                ImportKind::Ds => "DS".to_string(),
+                ImportKind::Amp => format!("AMP {}", self.import_slot),
+                ImportKind::Ir => format!("CAB {}", self.import_slot),
+            };
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!(
+                    "Se guarda en {target} · sobrescribe el modelo de fábrica de ese slot."
+                ))
+                .size(11.0)
+                .color(theme::ORANGE),
+            );
+        } else {
+            ui.label(
+                RichText::new("No se enviará nada al pedal desde esta pestaña.")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        }
+        ui.add_space(10.0);
+
+        // Actions --------------------------------------------------------
+        let ready = self.connected()
+            && kind.available()
+            && !self.import_path.trim().is_empty()
+            && !self.import_name.trim().is_empty()
+            && self.picker_rx.is_none();
+        ui.horizontal(|ui| {
+            if ui.button("Analizar").clicked() {
+                self.preview_import();
+            }
+            let import_button = egui::Button::new(
+                RichText::new("Importar")
+                    .strong()
+                    .color(Color32::from_rgb(16, 12, 8)),
+            )
+            .fill(accent)
+            .corner_radius(10)
+            .min_size(egui::vec2(150.0, 36.0));
+            let resp = ui.add_enabled(ready, import_button);
+            if resp.clicked() {
+                self.queue_import();
+                ui.ctx().request_repaint();
+            }
+            if !kind.available() {
+                ui.label(
+                    RichText::new("No disponible en este pedal")
+                        .size(11.0)
+                        .color(theme::RED),
+                );
+            }
+        });
+
+        if let Some(preview) = &self.import_preview {
+            ui.add_space(6.0);
+            match preview {
+                Ok(msg) => {
+                    ui.colored_label(theme::GREEN, msg);
+                }
+                Err(msg) => {
+                    ui.colored_label(theme::RED, msg);
+                }
+            }
+        }
+        if let Some(msg) = &self.import_status {
+            ui.add_space(6.0);
+            ui.colored_label(theme::GREEN, msg);
+        }
+        if let Some(msg) = &self.import_error {
+            ui.add_space(6.0);
+            ui.colored_label(theme::RED, msg);
+        }
+    }
+
     fn about_window(&mut self, ui: &mut egui::Ui) {
         let mut open = self.show_about;
         egui::Window::new("Acerca de L-EFCS")
@@ -1379,6 +2000,22 @@ impl LefcsApp {
 
 impl eframe::App for LefcsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Run a queued import first: the previous frame painted "Importando…",
+        // so the blocking MIDI transfer no longer looks like a freeze.
+        if let Some(job) = self.pending_import.take() {
+            self.run_import_job(job);
+            self.last_poll = Some(Instant::now());
+        }
+        // A file dropped anywhere on the window opens the import dialog.
+        if let Some(path) = ui
+            .ctx()
+            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            self.accept_dropped(path);
+        }
+        // Native file chooser result (or keep repainting while it is open).
+        self.poll_picker(ui.ctx());
+
         // Refresh the global status once per second while connected.
         if self.connected()
             && self
@@ -1415,6 +2052,42 @@ impl eframe::App for LefcsApp {
         self.status_bar(ui);
         self.central(ui);
     }
+}
+
+/// A large M-EFCS-style card used as the DS / AMP / IR tab.
+fn import_tab(ui: &mut egui::Ui, kind: ImportKind, selected: bool) -> bool {
+    let accent = kind.accent();
+    let (fill, stroke) = if selected {
+        (alpha(accent, 40), Stroke::new(1.5, accent))
+    } else {
+        (theme::CARD, Stroke::new(1.0, theme::BORDER))
+    };
+    let response = Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(140.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new(kind.title())
+                        .size(17.0)
+                        .strong()
+                        .color(if selected { accent } else { theme::TEXT }),
+                );
+                ui.label(
+                    RichText::new(kind.subtitle())
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            });
+        })
+        .response;
+    response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// A compact labelled slider for the global preset values.

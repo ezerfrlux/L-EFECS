@@ -33,6 +33,11 @@ pub const SPACE_DS_NAMES: u32 = 0xA;
 pub const SPACE_COMMAND: u32 = 0xE;
 pub const SPACE_COMMIT: u32 = 0xF;
 
+/// Staging buffer for NAM/IR uploads (same space number as the preset bank).
+pub const SPACE_UPLOAD: u32 = 0x0;
+/// Audition selector: `write_u8` field 0 = 1 (NAM) / 2 (CAB).
+pub const SPACE_AUDITION: u32 = 0xA;
+
 pub const MODEL_NAME_STRIDE: usize = 14;
 
 pub const HEADER_LEN: usize = 14;
@@ -251,6 +256,48 @@ pub fn poll() -> Vec<u8> {
     read(0, 86, SPACE_STATUS)
 }
 
+// Upload builders (NAM / IR import) ------------------------------------------
+
+/// One 1015-byte (or shorter) staging chunk, at byte offset `field`.
+pub fn upload_data(field: u32, payload: &[u8]) -> Vec<u8> {
+    // `+`, not `|`: M-EFCS adds `8 * len` to the base command, so a partial
+    // chunk whose length digit already has bit 6 set carries into the next
+    // digit. Using `|` silently drops the frame on the pedal.
+    let cmd = (CMD_READ + ((payload.len() as u32) << 3)) | FLAG_UPLOAD;
+    build(
+        CLS_WRITE,
+        cmd,
+        field,
+        payload.len() as u32,
+        SPACE_UPLOAD,
+        payload,
+    )
+}
+
+/// Ask the pedal to play the staged blob: 1 = NAM, 2 = CAB.
+pub fn upload_audition(kind: u8) -> Vec<u8> {
+    build(
+        CLS_WRITE,
+        CMD_WRITE_U8 | FLAG_UPLOAD,
+        0,
+        1,
+        SPACE_AUDITION,
+        &[kind],
+    )
+}
+
+/// Save the staged blob to a slot: field = slot-1 (AMP) or 0x100 + slot-1 (CAB).
+pub fn upload_save(field: u32) -> Vec<u8> {
+    build(
+        CLS_WRITE,
+        CMD_WRITE_U8 | FLAG_UPLOAD,
+        field,
+        1,
+        SPACE_COMMIT,
+        &[0],
+    )
+}
+
 pub fn read_preset() -> Vec<u8> {
     read(0, 448, SPACE_PRESET)
 }
@@ -380,5 +427,47 @@ mod tests {
             commit(),
             hex("F0 00 32 09 41 00 00 00 02 00 00 00 00 0F 00 00 00 0B 00 F7")
         );
+    }
+
+    #[test]
+    fn upload_audition_matches_capture() {
+        // Golden frame from jpfaria/mvave tests/test_upload.py
+        assert_eq!(
+            upload_audition(1),
+            hex("F0 00 32 09 49 00 00 40 02 00 00 00 00 1A 00 00 00 01 30 01 F7")
+        );
+    }
+
+    #[test]
+    fn upload_data_roundtrips() {
+        let payload: Vec<u8> = (0..1015).map(|i| (i * 7) as u8).collect();
+        let raw = upload_data(2030, &payload);
+        let f = parse(&raw, true).unwrap();
+        assert_eq!(f.cls, CLS_WRITE);
+        assert_eq!(f.cmd, CMD_READ | (1015u32 << 3) | FLAG_UPLOAD);
+        assert_eq!(f.field, 2030);
+        assert_eq!(f.length, 1015);
+        assert_eq!(f.space, SPACE_UPLOAD);
+        assert_eq!(f.payload, payload);
+    }
+
+    #[test]
+    fn partial_upload_chunk_uses_command_carry() {
+        // The last NAM chunk is 731 bytes. `8 * 731` already has bit 6 set,
+        // so CMD must be *added* (0x41 + 0x16D8 = 0x1719), not OR-ed
+        // (0x41 | 0x16D8 = 0x16D9). The capture has cmd 0x8001719 here.
+        let f = parse(&upload_data(7105, &[0u8; 731]), true).unwrap();
+        assert_eq!(f.cmd, 0x0800_1719);
+        assert_eq!(f.length, 731);
+        assert_eq!(f.field, 7105);
+    }
+
+    #[test]
+    fn upload_save_fields_are_slot_based() {
+        let f = parse(&upload_save(118), true).unwrap();
+        assert_eq!(f.space, SPACE_COMMIT);
+        assert_eq!(f.field, 118);
+        assert_eq!(f.payload, vec![0]);
+        assert_eq!(f.cmd & FLAG_UPLOAD, FLAG_UPLOAD);
     }
 }

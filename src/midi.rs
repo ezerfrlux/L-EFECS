@@ -155,9 +155,13 @@ impl MidiLink {
     /// Send a write frame and wait for the pedal's ack. The pedal silently
     /// drops frames with a bad checksum, so an ack is the only proof it landed.
     fn write_frame(&mut self, frame: &[u8]) -> Result<()> {
+        self.write_frame_timeout(frame, Duration::from_millis(900))
+    }
+
+    fn write_frame_timeout(&mut self, frame: &[u8], timeout: Duration) -> Result<()> {
         self.drain();
         self.send(frame)?;
-        let deadline = Instant::now() + Duration::from_millis(900);
+        let deadline = Instant::now() + timeout;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -170,6 +174,13 @@ impl MidiLink {
                 return Ok(());
             }
         }
+    }
+
+    /// Send a host→pedal write frame (used by NAM / IR uploads) and wait for
+    /// its ack. M-EFCS / `mvave` allow 5 s per upload frame: the last chunk in
+    /// particular can take a while to confirm.
+    pub fn send_acked(&mut self, frame: &[u8]) -> Result<()> {
+        self.write_frame_timeout(frame, Duration::from_secs(5))
     }
 
     /// Send a request and wait for its SysEx reply, skipping acks.
